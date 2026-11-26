@@ -1128,12 +1128,13 @@ def run_self_test() -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Feral Desktop Command Center Server")
     parser.add_argument("--serve", action="store_true", help="Run the live Uvicorn HTTP/WebSocket server")
+    parser.add_argument("--no-llm", action="store_true", help="Boot UI/API server without loading 9B GPU weights")
     parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765)")
     args = parser.parse_args()
 
     if args.serve:
-        cc = FeralCommandCenter(workspace_root=SANDBOX_WORKSPACE, load_llm=True)
+        cc = FeralCommandCenter(workspace_root=SANDBOX_WORKSPACE, load_llm=not args.no_llm)
         fastapi_app = create_command_center_app(cc)
         uvicorn.run(fastapi_app, host=args.host, port=args.port)
     else:

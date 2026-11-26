@@ -116,7 +116,7 @@ def main() -> None:
         r_html = httpx.get(f"{base_url}/", timeout=3.0)
         r_css = httpx.get(f"{base_url}/ui/styles.css", timeout=3.0)
         r_js = httpx.get(f"{base_url}/ui/app.js", timeout=3.0)
-        assert r_html.status_code == 200 and "FERAL COMMAND CENTER" in r_html.text
+        assert r_html.status_code == 200 and "Feral" in r_html.text
         assert r_css.status_code == 200 and "--bg-void" in r_css.text
         assert r_js.status_code == 200 and "renderMarkdownWithCodeBlocks" in r_js.text
 

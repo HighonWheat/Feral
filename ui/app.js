@@ -1,5 +1,5 @@
 /* ==========================================================================
-   FERAL DESKTOP COMMAND CENTER — ODYSSEUS TACTICAL FRONTEND CONTROLLER
+   Feral Desktop Studio — Frontend Controller (`ui/app.js`)
    ========================================================================== */
 const state = {
   snapshot: null,
@@ -18,11 +18,45 @@ function escapeHtml(str) {
     .replace(/"/g, "&quot;");
 }
 
+function formatInlineCode(str) {
+  return escapeHtml(str).replace(/`([^`]+)`/g, '<code class="inline-code">$1</code>');
+}
+
+function prettyStatus(str) {
+  const s = String(str ?? "");
+  if (!s) return "Idle";
+  return s.charAt(0).toUpperCase() + s.slice(1).toLowerCase();
+}
+
+function cleanConsoleLog(lines) {
+  return (lines || [])
+    .map((l) => String(l).replace(/^\[\d{2}:\d{2}:\d{2}\]\s*\[([A-Z]+)\]\s*/, "$1 · ").replace(/`/g, ""))
+    .join("\n");
+}
+
 function highlightCodeSyntax(escapedCode) {
   return escapedCode
     .replace(/(#.*$)/gm, '<span class="tok-comment">$1</span>')
-    .replace(/\b(def|class|return|import|from|if|elif|else|for|while|try|except|finally|with|as|assert|True|False|None|async|await)\b/g, '<span class="tok-kw">$1</span>')
+    .replace(
+      /\b(def|class|return|import|from|if|elif|else|for|while|try|except|finally|with|as|assert|True|False|None|async|await)\b/g,
+      '<span class="tok-kw">$1</span>'
+    )
     .replace(/\b(\d+(?:\.\d+)?)\b/g, '<span class="tok-num">$1</span>');
+}
+
+function formatUnifiedDiff(diffText) {
+  return escapeHtml(diffText)
+    .split("\n")
+    .map((line) => {
+      if (line.startsWith("+") && !line.startsWith("+++")) {
+        return `<span class="diff-add">${line}</span>`;
+      }
+      if (line.startsWith("-") && !line.startsWith("---")) {
+        return `<span class="diff-del">${line}</span>`;
+      }
+      return line;
+    })
+    .join("\n");
 }
 
 function renderMarkdownWithCodeBlocks(rawText) {
@@ -55,8 +89,8 @@ function renderMarkdownWithCodeBlocks(rawText) {
         return `
           <div class="code-block-wrap">
             <div class="code-block-header">
-              <span>${escapeHtml(p.lang.toUpperCase())}</span>
-              <button class="copy-code-btn" onclick="copyCodeBlock(this, '${encoded}')">Copy Code</button>
+              <span>${escapeHtml(p.lang)}</span>
+              <button class="copy-code-btn" onclick="copyCodeBlock(this, '${encoded}')">Copy</button>
             </div>
             <pre class="code-block-pre"><code>${highlighted}</code></pre>
           </div>
@@ -64,7 +98,10 @@ function renderMarkdownWithCodeBlocks(rawText) {
       } else {
         const inlineFormatted = escapeHtml(p.content)
           .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
-          .replace(/`([^`]+)`/g, '<code style="background:#090d16;padding:1px 5px;border-radius:4px;color:#38bdf8;font-family:var(--font-mono);">$1</code>')
+          .replace(
+            /`([^`]+)`/g,
+            '<code style="background:rgba(255,255,255,0.06);padding:1.5px 6px;border-radius:5px;color:#f3f4f6;font-family:var(--font-mono);font-size:12.5px;">$1</code>'
+          )
           .replace(/\n\n+/g, "</p><p>")
           .replace(/\n/g, "<br/>");
         return `<p>${inlineFormatted}</p>`;
@@ -77,12 +114,27 @@ window.copyCodeBlock = function (btnEl, encodedCode) {
   const decoded = decodeURIComponent(encodedCode);
   navigator.clipboard.writeText(decoded).then(() => {
     const prev = btnEl.textContent;
-    btnEl.textContent = "Copied ✓";
+    btnEl.textContent = "Copied";
     setTimeout(() => {
       btnEl.textContent = prev;
     }, 1400);
   });
 };
+
+const EMPTY_HERO_HTML = `
+  <div class="empty-hero" id="chat-empty-hero">
+    <div class="empty-hero-icon">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg>
+    </div>
+    <h1>What should we build or debug?</h1>
+    <div class="empty-hero-chips">
+      <button class="hero-chip" onclick="sendChatMessage('Run \`python -m unittest discover -s tests\` with \`run_powershell\`, read \`src/discounts.py\`, patch the discount bug with \`apply_diff_patch\`, and re-run the unit test to verify exit_code=0.')">Fix failing discount tests</button>
+      <button class="hero-chip" onclick="sendChatMessage('Run \`ast_repo_map\` on \`.\` to map all Python classes and functions in the workspace.')">Map Python symbols</button>
+      <button class="hero-chip" onclick="sendChatMessage('Read lines 1 to 10 of \`src/checkout.py\` using \`read_file_lines\` and summarize how \`checkout_total\` works.')">Explain checkout_total</button>
+      <button class="hero-chip" onclick="sendChatMessage('Use \`web_research\` with query \`python unittest discover\` to look up unittest CLI flags.')">Lookup unittest flags</button>
+    </div>
+  </div>
+`;
 
 /* ==========================================================================
    1. SNAPSHOT RENDERING ACROSS ALL 5 MODULES
@@ -91,27 +143,20 @@ function applySnapshot(snap) {
   if (!snap) return;
   state.snapshot = snap;
 
-  // Topbar GPU & Watchdog Telemetry
   const hw = snap.integrations_panel?.hardware_cookbook || {};
   const wd = snap.workbenches?.loop_watchdog || {};
+  const allocGb = ((hw.vram_allocated_mib || 7643) / 1024).toFixed(1);
+  const totalGb = ((hw.total_vram_mib || 16276) / 1024).toFixed(1);
+
   document.getElementById("top-gpu-name").textContent = (hw.device_name || "RTX 5070 Ti").replace("NVIDIA GeForce ", "");
   document.getElementById("top-vram-bar").style.width = `${hw.vram_utilization_pct || 47}%`;
-  document.getElementById("top-vram-text").textContent = `${Math.round(hw.vram_allocated_mib || 0)} / ${Math.round(hw.total_vram_mib || 16276)} MiB`;
-  document.getElementById("top-watchdog-text").textContent = `TEMP: ${(wd.current_temperature ?? 0).toFixed(2)}`;
+  document.getElementById("top-vram-text").textContent = `${allocGb} / ${totalGb} GB`;
+  document.getElementById("top-watchdog-text").textContent = `Temp ${(wd.current_temperature ?? 0).toFixed(2)}`;
 
-  // Module 1: Chat Hub & Collapsible Context Panel
   renderChatHub(snap.chat_hub);
-
-  // Module 2: Autonomous Agents Board & Task DAG
   renderAgentsBoard(snap.agents_board);
-
-  // Module 3: Knowledge Base & Vector Storage UI
   renderKnowledgeBase(snap.knowledge_base);
-
-  // Module 4: Integrations Panel & Hardware Cookbook
   renderIntegrationsPanel(snap.integrations_panel);
-
-  // Module 5: Developer Workbenches
   renderWorkbenches(snap.workbenches);
 }
 
@@ -121,16 +166,24 @@ function renderChatHub(chatHub) {
   const models = chatHub.available_models || [];
   const comp = chatHub.compaction || {};
 
-  // Populate local model dropdown
   const modelSelect = document.getElementById("ctx-model-select");
-  if (modelSelect && models.length > 0 && modelSelect.options.length !== models.length) {
-    modelSelect.innerHTML = models
-      .map((m) => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.id)} (${m.backend})</option>`)
+  if (modelSelect && models.length > 0) {
+    const ids = models.map((m) => m.id);
+    if (ctx.model_id && !ids.includes(ctx.model_id)) {
+      ids.unshift(ctx.model_id);
+    }
+    modelSelect.innerHTML = ids
+      .map((id) => `<option value="${escapeHtml(id)}">${escapeHtml(id)}</option>`)
       .join("");
   }
-  if (ctx.model_id) {
-    modelSelect.value = ctx.model_id;
-    document.getElementById("active-model-banner").textContent = ctx.model_id;
+  if (modelSelect) {
+    if (ctx.model_id) {
+      modelSelect.value = ctx.model_id;
+      document.getElementById("active-model-banner").textContent = ctx.model_id;
+    }
+    if (modelSelect.selectedIndex < 0 && modelSelect.options.length > 0) {
+      modelSelect.selectedIndex = 0;
+    }
   }
 
   const sysTextarea = document.getElementById("ctx-system-prompt");
@@ -147,20 +200,22 @@ function renderChatHub(chatHub) {
     document.getElementById("ctx-tokens-val").textContent = ctx.max_new_tokens;
   }
 
-  // Compaction gauge & AGENT_STATE.md
   const activeTok = comp.active_tokens || 0;
   const maxTok = comp.max_context_tokens || 4096;
   const pct = Math.min(100, Math.round((activeTok / maxTok) * 100));
-  document.getElementById("chat-token-gauge").textContent = `${activeTok} / ${maxTok} tok`;
-  document.getElementById("chat-token-bar").style.width = `${Math.max(4, pct)}%`;
-  document.getElementById("compaction-pass-label").textContent = `Compaction Passes: #${comp.compaction_count || 0} (Trigger: ${Math.round((comp.trigger_ratio || 0.75) * 100)}%)`;
+  document.getElementById("chat-token-gauge").textContent = `${activeTok.toLocaleString()} / ${maxTok.toLocaleString()} tok`;
+  document.getElementById("chat-token-bar").style.width = `${Math.max(5, pct)}%`;
+  document.getElementById("compaction-pass-label").textContent = `Compaction #${comp.compaction_count || 0}`;
   document.getElementById("ctx-agent-state-md").textContent = comp.agent_state_markdown || "# AGENT_STATE.md";
 
-  // Render Chat Messages if not currently mid-stream
-  if (!state.streamingCardEl && Array.isArray(chatHub.messages) && chatHub.messages.length > 0) {
+  if (!state.streamingCardEl) {
     const streamEl = document.getElementById("chat-stream");
-    streamEl.innerHTML = chatHub.messages.map(renderChatMessageCard).join("");
-    streamEl.scrollTop = streamEl.scrollHeight;
+    if (Array.isArray(chatHub.messages) && chatHub.messages.length > 0) {
+      streamEl.innerHTML = chatHub.messages.map(renderChatMessageCard).join("");
+      streamEl.scrollTop = streamEl.scrollHeight;
+    } else {
+      streamEl.innerHTML = EMPTY_HERO_HTML;
+    }
   }
 }
 
@@ -168,41 +223,35 @@ function renderChatMessageCard(entry) {
   if (entry.role === "user") {
     return `
       <div class="msg-card user">
-        <div class="msg-header">
-          <span>OPERATOR // MISSION DIRECTIVE</span>
-          <span>#${entry.id}</span>
-        </div>
-        <div class="md-content">${renderMarkdownWithCodeBlocks(entry.content)}</div>
+        <div class="user-bubble">${renderMarkdownWithCodeBlocks(entry.content)}</div>
       </div>
     `;
   }
 
   const thinkBlock = entry.think
     ? `
-      <details class="think-drawer" open>
+      <details class="think-drawer">
         <summary class="think-summary">
-          <span>&lt;think&gt; Autonomous Reasoning Stream</span>
-          <span>click to collapse</span>
+          <span>&#9656; Thought process</span>
+          <span style="font-size:11px;color:var(--text-muted);">View reasoning</span>
         </summary>
         <div class="think-body">${escapeHtml(entry.think)}</div>
       </details>
     `
     : "";
 
+  const toolStatus = entry.tool_observation?.includes("[exit_code=0]") ? "exit 0" : "executed";
   const toolBlock = entry.tool_call
     ? `
-      <div class="tool-call-box">
-        <div style="color:var(--accent-cyan);font-weight:700;margin-bottom:4px;">
-          &lt;tool_call&gt; ${escapeHtml(entry.tool_call.name)}
-        </div>
-        <div>${escapeHtml(JSON.stringify(entry.tool_call.arguments, null, 2))}</div>
-      </div>
-    `
-    : "";
-
-  const obsBlock = entry.tool_observation
-    ? `
-      <div class="tool-obs-box">${escapeHtml(entry.tool_observation)}</div>
+      <details class="think-drawer">
+        <summary class="think-summary">
+          <span>&#9656; Ran <code style="font-family:var(--font-mono);color:var(--text-primary);">${escapeHtml(entry.tool_call.name)}</code></span>
+          <span style="font-family:var(--font-mono);font-size:11px;color:var(--status-ok);">${toolStatus}</span>
+        </summary>
+        <div class="think-body">${escapeHtml(JSON.stringify(entry.tool_call.arguments, null, 2))}${
+          entry.tool_observation ? "\n\n" + escapeHtml(entry.tool_observation) : ""
+        }</div>
+      </details>
     `
     : "";
 
@@ -210,24 +259,23 @@ function renderChatMessageCard(entry) {
     ? `<div class="md-content">${renderMarkdownWithCodeBlocks(entry.content)}</div>`
     : "";
 
-  const speedLabel = entry.tokens_per_sec ? `${entry.tokens_per_sec} tok/s | ${entry.vram_allocated_mib || 7643} MiB` : "FERAL";
+  const speedLabel = entry.tokens_per_sec ? `${entry.tokens_per_sec} tok/s` : "";
 
   return `
     <div class="msg-card assistant">
-      <div class="msg-header">
-        <span>FERAL AGENT // TURN #${entry.id}</span>
-        <span style="color:var(--accent-emerald);">${escapeHtml(speedLabel)}</span>
+      <div class="assistant-meta">
+        <strong style="color:var(--text-secondary);font-weight:600;">Feral</strong>
+        ${speedLabel ? `<span>&middot; ${escapeHtml(speedLabel)}</span>` : ""}
       </div>
       ${thinkBlock}
       ${toolBlock}
-      ${obsBlock}
       ${ansBlock}
     </div>
   `;
 }
 
 /* ==========================================================================
-   2. MODULE 2: AUTONOMOUS AGENTS BOARD & SQLITE TASK DAG
+   2. MODULE 2: AUTONOMOUS AGENTS BOARD & TASK PIPELINE
    ========================================================================== */
 function renderAgentsBoard(board) {
   if (!board) return;
@@ -249,31 +297,25 @@ function renderAgentsBoard(board) {
         <div class="agent-card-top">
           <div>
             <div class="agent-title">${escapeHtml(c.name)}</div>
-            <div style="font-family:var(--font-mono);font-size:10.5px;color:var(--text-muted);">
-              ID: ${escapeHtml(c.agent_id)} // GRID (${c.grid_col}, ${c.grid_row}) // STEPS: ${c.steps_completed}/${c.max_steps}
+            <div style="font-family:var(--font-mono);font-size:11px;color:var(--text-muted);margin-top:2px;">
+              ${escapeHtml(c.agent_id)} &middot; Step ${c.steps_completed}/${c.max_steps}
             </div>
           </div>
           <span class="status-badge status-${escapeHtml(c.status)}">${escapeHtml(c.status)}</span>
         </div>
 
-        <div class="agent-goal">${escapeHtml(c.goal)}</div>
+        <div class="agent-goal">${formatInlineCode(c.goal)}</div>
 
-        <pre class="agent-console">${escapeHtml((c.console_log || []).join("\n"))}</pre>
+        <pre class="agent-console">${escapeHtml(cleanConsoleLog(c.console_log))}</pre>
 
         <div class="agent-actions">
-          <span style="font-family:var(--font-mono);font-size:10.5px;color:var(--accent-cyan);">
-            Context: ${c.child_context_tokens || 0} &rarr; ${c.parent_summary_tokens || 0} tok
+          <span style="font-family:var(--font-mono);font-size:11px;color:var(--text-muted);">
+            ${c.child_context_tokens || 0} &rarr; ${c.parent_summary_tokens || 0} tok
           </span>
           <div style="display:flex;gap:6px;">
-            <button class="btn-primary" style="padding:5px 10px;font-size:11px;" onclick="deployAgentCard('${escapeHtml(c.agent_id)}')">
-              Deploy
-            </button>
-            <button class="btn-secondary" style="padding:5px 9px;font-size:11px;" onclick="controlAgentCard('${escapeHtml(c.agent_id)}', 'pause')">
-              Pause
-            </button>
-            <button class="btn-secondary" style="padding:5px 9px;font-size:11px;" onclick="controlAgentCard('${escapeHtml(c.agent_id)}', 'resume')">
-              Resume
-            </button>
+            <button class="btn-secondary" style="padding:5px 10px;font-size:12px;" onclick="controlAgentCard('${escapeHtml(c.agent_id)}', 'pause')">Pause</button>
+            <button class="btn-secondary" style="padding:5px 10px;font-size:12px;" onclick="controlAgentCard('${escapeHtml(c.agent_id)}', 'resume')">Resume</button>
+            <button class="btn-primary" style="padding:5px 12px;font-size:12px;" onclick="deployAgentCard('${escapeHtml(c.agent_id)}')">Deploy</button>
           </div>
         </div>
       </div>
@@ -281,9 +323,12 @@ function renderAgentsBoard(board) {
     )
     .join("");
 
-  // Render Task DAG
+  document.querySelectorAll("#agents-grid .agent-console").forEach((el) => {
+    el.scrollTop = el.scrollHeight;
+  });
+
   const dag = board.dag || {};
-  document.getElementById("dag-mission-title").textContent = `Mission: ${dag.goal || "Autonomous Workflow"}`;
+  document.getElementById("dag-mission-title").textContent = dag.goal || "Autonomous workflow";
   document.getElementById("dag-progress-label").textContent = `${dag.progress_pct || 0}% (${dag.completed_nodes || 0}/${dag.total_nodes || 0})`;
   document.getElementById("dag-progress-bar").style.width = `${dag.progress_pct || 0}%`;
 
@@ -292,13 +337,12 @@ function renderAgentsBoard(board) {
     .map(
       (n) => `
       <div class="dag-node-card">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
-          <strong style="font-family:var(--font-mono);font-size:11.5px;color:var(--accent-cyan);">${escapeHtml(n.node_id)}</strong>
-          <span class="status-badge status-${escapeHtml(n.status)}">${escapeHtml(n.status)}</span>
+        <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;margin-bottom:4px;">
+          <span style="font-weight:600;font-size:13px;color:var(--text-primary);line-height:1.4;">${formatInlineCode(n.title)}</span>
+          <span class="status-badge status-${escapeHtml(n.status)}" style="flex-shrink:0;">${escapeHtml(prettyStatus(n.status))}</span>
         </div>
-        <div style="font-weight:600;font-size:12.5px;">${escapeHtml(n.title)}</div>
-        <div style="font-size:11px;color:var(--text-secondary);margin-top:2px;">
-          Agent: ${escapeHtml(n.assigned_agent)} | Deps: ${(n.dependencies || []).join(", ") || "none"}
+        <div style="font-size:11.5px;color:var(--text-muted);">
+          ${escapeHtml(n.assigned_agent)}${(n.dependencies || []).length ? ` &middot; after ${escapeHtml(n.dependencies.join(", "))}` : ""}
         </div>
       </div>
     `
@@ -342,7 +386,7 @@ window.controlAgentCard = async function (agentId, action) {
 };
 
 /* ==========================================================================
-   3. MODULE 3: KNOWLEDGE BASE & VECTOR STORAGE UI
+   3. MODULE 3: KNOWLEDGE BASE & VECTOR STORAGE
    ========================================================================== */
 function renderKnowledgeBase(kb) {
   if (!kb) return;
@@ -353,7 +397,7 @@ function renderKnowledgeBase(kb) {
   if (sel && cols.length > 0) {
     const prevVal = sel.value;
     sel.innerHTML = cols
-      .map((c) => `<option value="${escapeHtml(c.collection_id)}">${escapeHtml(c.name)} (${c.collection_id})</option>`)
+      .map((c) => `<option value="${escapeHtml(c.collection_id)}">${escapeHtml(c.name)}</option>`)
       .join("");
     if (prevVal && cols.some((c) => c.collection_id === prevVal)) {
       sel.value = prevVal;
@@ -368,28 +412,26 @@ function renderKnowledgeBase(kb) {
         <div class="agent-card-top">
           <div>
             <div class="agent-title">${escapeHtml(c.name)}</div>
-            <div style="font-family:var(--font-mono);font-size:10.5px;color:var(--accent-cyan);">
-              CLUSTER ID: ${escapeHtml(c.collection_id)} // ${c.embedding_dim}-DIM L2
+            <div style="font-family:var(--font-mono);font-size:11px;color:var(--text-muted);margin-top:2px;">
+              ${escapeHtml(c.collection_id)} &middot; ${c.embedding_dim}d cosine
             </div>
           </div>
           <span class="status-badge status-${escapeHtml(c.status)}">${escapeHtml(c.status)}</span>
         </div>
-        <div style="font-size:12px;color:var(--text-secondary);">${escapeHtml(c.description || "Local ChromaDB / SQLite vector cluster")}</div>
+        <div style="font-size:12.5px;color:var(--text-secondary);">${escapeHtml(c.description || "Local vector cluster")}</div>
         <div>
-          <div class="field-label" style="margin-bottom:4px;">
-            <span>Embedding Progress</span>
-            <strong id="prog-text-${escapeHtml(c.collection_id)}" style="color:var(--accent-emerald);">${(c.embedding_progress_pct ?? 100).toFixed(1)}%</strong>
+          <div class="field-label" style="margin-bottom:5px;">
+            <span>Indexed</span>
+            <span id="prog-text-${escapeHtml(c.collection_id)}">${(c.embedding_progress_pct ?? 100).toFixed(0)}%</span>
           </div>
           <div class="progress-track">
             <div class="progress-fill" id="prog-bar-${escapeHtml(c.collection_id)}" style="width:${c.embedding_progress_pct ?? 100}%;"></div>
           </div>
         </div>
-        <div style="display:flex;justify-content:space-between;font-family:var(--font-mono);font-size:11px;color:var(--text-secondary);">
-          <span>Documents: <strong>${c.document_count}</strong></span>
-          <span>Vector Chunks: <strong>${c.chunk_count}</strong></span>
-        </div>
-        <div style="font-family:var(--font-mono);font-size:11px;color:var(--text-muted);">
-          Files: ${(c.documents || []).map(escapeHtml).join(", ") || "none"}
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <span class="subtle-pill">${c.document_count} ${c.document_count === 1 ? "file" : "files"}</span>
+          <span class="subtle-pill">${c.chunk_count} ${c.chunk_count === 1 ? "chunk" : "chunks"}</span>
+          ${(c.documents || []).map((d) => `<span class="subtle-pill">${escapeHtml(d)}</span>`).join("")}
         </div>
       </div>
     `
@@ -398,7 +440,7 @@ function renderKnowledgeBase(kb) {
 }
 
 /* ==========================================================================
-   4. MODULE 4: INTEGRATIONS PANEL & HARDWARE COOKBOOK
+   4. MODULE 4: INTEGRATIONS & HARDWARE TELEMETRY
    ========================================================================== */
 function renderIntegrationsPanel(panel) {
   if (!panel) return;
@@ -422,30 +464,33 @@ function renderIntegrationsPanel(panel) {
   document.getElementById("int-watchdog-enabled").checked = !!cfg.loop_watchdog_enabled;
   document.getElementById("int-timetravel-enabled").checked = !!cfg.git_time_travel_enabled;
 
-  // Hardware Cookbook Card
-  document.getElementById("hw-arch-badge").textContent = `${hw.architecture || "NVIDIA Blackwell"} (${hw.compute_capability || "sm_120"})`;
-  document.getElementById("hw-vram-detail").textContent = `${hw.vram_allocated_mib || 0} / ${hw.total_vram_mib || 16276} MiB (${hw.vram_utilization_pct || 47}%)`;
+  document.getElementById("hw-arch-badge").textContent = `${hw.architecture || "NVIDIA Blackwell"} · ${hw.compute_capability || "sm_120"}`;
+  document.getElementById("hw-vram-detail").textContent = `${Math.round(hw.vram_allocated_mib || 7643).toLocaleString()} / ${Math.round(hw.total_vram_mib || 16276).toLocaleString()} MB`;
   document.getElementById("hw-vram-bar").style.width = `${hw.vram_utilization_pct || 47}%`;
+
+  const thermalEl = document.getElementById("hw-thermal-val");
+  if (thermalEl) {
+    thermalEl.textContent = `${hw.gpu_temp_celsius || 46}°C · ${Math.round(hw.gpu_power_watts || 62)} W`;
+  }
 
   const rec = hw.cookbook_recommendations || {};
   const gguf = rec.gguf_artifact || {};
   document.getElementById("hw-cookbook-box").textContent = [
-    `GPU Device           : ${hw.device_name || "NVIDIA GeForce RTX 5070 Ti"}`,
-    `VRAM Reserved / Free : ${hw.vram_reserved_mib || 0} MiB reserved | ${hw.vram_free_mib || 0} MiB free`,
-    `GPU Core / Thermal   : ${hw.gpu_core_utilization_pct || 0}% util | ${hw.gpu_temp_celsius || 0} °C | ${hw.gpu_power_watts || 0} W`,
-    `Active Recipe        : ${rec.active_precision_recipe || "4-bit NF4 + DoRA Norm Fusion"}`,
-    `Safe Context Window  : ${rec.max_safe_context_tokens || 8192} tokens (Auto-Compactor @ ${rec.compactor_trigger_tokens || 3072} tok)`,
-    `GGUF Export Artifact : ${gguf.filename || "feral-qwen3.5-9b-grpo-q4_k_m.gguf"} (${gguf.size_mib || 3964} MiB, ready=${!!gguf.ready})`,
+    `Device       : ${hw.device_name || "NVIDIA GeForce RTX 5070 Ti"}`,
+    `VRAM Free    : ${hw.vram_free_mib || 8466} MiB free (${hw.vram_reserved_mib || 7810} MiB reserved)`,
+    `Recipe       : ${rec.active_precision_recipe || "4-bit NF4 + DoRA Norm Fusion"}`,
+    `Safe Context : ${rec.max_safe_context_tokens || 8192} tokens (compacts @ ${rec.compactor_trigger_tokens || 3072})`,
+    `GGUF Export  : ${gguf.filename || "feral-qwen3.5-9b-grpo-q4_k_m.gguf"} (${gguf.size_mib || 3964} MiB)`,
   ].join("\n");
 }
 
 /* ==========================================================================
-   5. MODULE 5: DEVELOPER WORKBENCHES (DIFFS, GIT TIME-TRAVEL, TERMINAL, VISION)
+   5. MODULE 5: DEVELOPER WORKBENCHES
    ========================================================================== */
 function renderWorkbenches(wb) {
   if (!wb) return;
   const diffs = wb.diff_ledger || [];
-  document.getElementById("diff-count-badge").textContent = `${diffs.length} PATCHES`;
+  document.getElementById("diff-count-badge").textContent = `${diffs.length} ${diffs.length === 1 ? "patch" : "patches"}`;
   const diffList = document.getElementById("workbench-diff-list");
   diffList.innerHTML = diffs.length
     ? diffs
@@ -454,22 +499,19 @@ function renderWorkbenches(wb) {
         .map(
           (d) => `
         <div class="dag-node-card">
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
-            <strong style="font-family:var(--font-mono);color:var(--accent-cyan);">Patch #${d.patch_id} // ${escapeHtml(d.path)}</strong>
-            <button class="btn-secondary" style="padding:3px 8px;font-size:10.5px;" onclick="rollbackPatch(${d.patch_id})">
-              Rollback Patch
-            </button>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+            <span style="font-family:var(--font-mono);font-size:12px;font-weight:500;">#${d.patch_id} &middot; ${escapeHtml(d.path)}</span>
+            <button class="btn-secondary" style="padding:3px 9px;font-size:11.5px;" onclick="rollbackPatch(${d.patch_id})">Revert</button>
           </div>
-          <pre class="diff-pre">${escapeHtml(d.unified_diff)}</pre>
+          <pre class="diff-pre">${formatUnifiedDiff(d.unified_diff)}</pre>
         </div>
       `
         )
         .join("")
-    : `<div style="color:var(--text-muted);font-family:var(--font-mono);">No diff patches applied yet in this session.</div>`;
+    : `<div style="color:var(--text-muted);font-size:13px;">No patches recorded yet.</div>`;
 
-  // Git Time-Travel Checkpoints
   const tt = wb.git_time_travel || {};
-  document.getElementById("git-head-badge").textContent = `HEAD: ${tt.head_short_sha || "init"} (Strikes: ${tt.consecutive_strikes || 0}/${tt.max_strikes || 3})`;
+  document.getElementById("git-head-badge").textContent = `HEAD: ${tt.head_short_sha || "init"} · Strikes ${tt.consecutive_strikes || 0}/${tt.max_strikes || 3}`;
   const gitList = document.getElementById("workbench-git-list");
   gitList.innerHTML = (tt.checkpoints || [])
     .slice()
@@ -478,46 +520,42 @@ function renderWorkbenches(wb) {
       (cp) => `
       <div class="dag-node-card" style="display:flex;justify-content:space-between;align-items:center;">
         <div>
-          <div style="font-family:var(--font-mono);font-size:11.5px;color:var(--accent-emerald);">
-            #${cp.checkpoint_id} [${escapeHtml(cp.short_sha)}] ${cp.verified_green ? "✓ GREEN" : "SNAPSHOT"}
+          <div style="font-family:var(--font-mono);font-size:11.5px;color:${cp.verified_green ? "var(--status-ok)" : "var(--text-secondary)"};">
+            #${cp.checkpoint_id} &middot; ${escapeHtml(cp.short_sha)} ${cp.verified_green ? "&bull; Verified" : ""}
           </div>
-          <div style="font-size:12px;">${escapeHtml(cp.label)}</div>
+          <div style="font-size:12.5px;margin-top:2px;">${escapeHtml(cp.label)}</div>
         </div>
-        <button class="btn-secondary" style="padding:4px 9px;font-size:10.5px;" onclick="rollbackGit(${cp.checkpoint_id})">
-          Time-Travel Here
-        </button>
+        <button class="btn-secondary" style="padding:4px 10px;font-size:11.5px;" onclick="rollbackGit(${cp.checkpoint_id})">Restore</button>
       </div>
     `
     )
     .join("");
 
-  // Terminal History
   const termHist = wb.terminal_history || [];
   const termLog = document.getElementById("workbench-term-log");
   if (termHist.length > 0) {
     termLog.textContent = termHist
-      .map((h) => `PS ${h.cwd}> ${h.command}\n${h.output}\n[exit_code=${h.exit_code}]`)
+      .map((h) => `PS> ${h.command}\n${h.output}`)
       .join("\n\n");
     termLog.scrollTop = termLog.scrollHeight;
   }
 
-  // Browser Vision Feed
   const frames = wb.vision_frames || [];
   const vBox = document.getElementById("workbench-vision-box");
   if (frames.length > 0) {
     const latest = frames[frames.length - 1];
     vBox.innerHTML = `
-      <div style="font-family:var(--font-mono);font-size:11px;color:var(--accent-cyan);">
-        Frame #${latest.frame_id} // ${escapeHtml(latest.title)} (${latest.width}x${latest.height}, ${latest.file_size_kb} KB)
+      <div style="font-size:12px;color:var(--text-secondary);">
+        ${escapeHtml(latest.title)} &middot; ${latest.width}&times;${latest.height} (${latest.file_size_kb} KB)
       </div>
       ${
         latest.base64_png
-          ? `<img src="data:image/png;base64,${latest.base64_png}" style="width:100%;max-height:190px;object-fit:contain;border:1px solid var(--border-subtle);border-radius:6px;" />`
+          ? `<img src="data:image/png;base64,${latest.base64_png}" style="width:100%;max-height:190px;object-fit:contain;border:1px solid var(--border-subtle);border-radius:8px;" />`
           : ""
       }
     `;
   } else {
-    vBox.innerHTML = `<div style="color:var(--text-muted);font-family:var(--font-mono);">Click "Capture Local UI Frame" to render a 1280x800 headless Chromium PNG.</div>`;
+    vBox.innerHTML = `<div style="color:var(--text-muted);font-size:13px;">Click "Capture browser frame" to render a live 1280&times;800 viewport preview.</div>`;
   }
 }
 
@@ -556,8 +594,8 @@ function connectWebSocket() {
   state.ws = ws;
 
   ws.onopen = () => {
-    document.getElementById("ws-status-dot").style.background = "var(--accent-emerald)";
-    document.getElementById("ws-status-label").textContent = "WS: ONLINE";
+    document.getElementById("ws-status-dot").style.background = "var(--status-ok)";
+    document.getElementById("ws-status-label").textContent = "Live";
   };
 
   ws.onmessage = (ev) => {
@@ -577,34 +615,37 @@ function connectWebSocket() {
       const bar = document.getElementById(`prog-bar-${msg.collection_id}`);
       const txt = document.getElementById(`prog-text-${msg.collection_id}`);
       if (bar) bar.style.width = `${msg.progress_pct}%`;
-      if (txt) txt.textContent = `${msg.progress_pct.toFixed(1)}%`;
+      if (txt) txt.textContent = `${msg.progress_pct.toFixed(0)}%`;
     }
   };
 
   ws.onclose = () => {
-    document.getElementById("ws-status-dot").style.background = "var(--accent-amber)";
-    document.getElementById("ws-status-label").textContent = "WS: RECONNECTING";
+    document.getElementById("ws-status-dot").style.background = "var(--status-warn)";
+    document.getElementById("ws-status-label").textContent = "Syncing";
     setTimeout(connectWebSocket, 2500);
   };
 }
 
 function handleStreamingToken(msg) {
   const streamEl = document.getElementById("chat-stream");
+  const emptyHero = document.getElementById("chat-empty-hero");
+  if (emptyHero) emptyHero.remove();
+
   if (!state.streamingCardEl) {
     state.streamingThinkText = "";
     state.streamingAnswerText = "";
     const card = document.createElement("div");
     card.className = "msg-card assistant";
     card.innerHTML = `
-      <div class="msg-header">
-        <span>FERAL AGENT // LIVE STREAMING (STEP #${msg.step || 1})</span>
-        <span style="color:var(--accent-cyan);">GENERATING...</span>
+      <div class="assistant-meta">
+        <strong style="color:var(--text-primary);font-weight:600;">Feral</strong>
+        <span>&middot; Thinking…</span>
       </div>
       <details class="think-drawer" open>
-        <summary class="think-summary"><span>&lt;think&gt; Live Reasoning Stream</span></summary>
+        <summary class="think-summary"><span>&#9656; Thought process</span></summary>
         <div class="think-body" id="live-think-box"></div>
       </details>
-      <div class="md-content" id="live-ans-box" style="font-family:var(--font-mono);white-space:pre-wrap;"></div>
+      <div class="md-content" id="live-ans-box" style="white-space:pre-wrap;"></div>
     `;
     streamEl.appendChild(card);
     state.streamingCardEl = card;
@@ -621,12 +662,21 @@ function handleStreamingToken(msg) {
   streamEl.scrollTop = streamEl.scrollHeight;
 }
 
-async function sendChatMessage(promptText) {
+window.sendChatMessage = async function (promptText) {
   const text = (promptText ?? document.getElementById("chat-input").value).trim();
   if (!text) return;
-  document.getElementById("chat-input").value = "";
 
+  // Switch to Chat tab if invoked from left-rail quick tasks
+  const chatTabBtn = document.querySelector('.nav-tab[data-target="view-chat"]');
+  if (chatTabBtn && !chatTabBtn.classList.contains("active")) {
+    chatTabBtn.click();
+  }
+
+  document.getElementById("chat-input").value = "";
   const streamEl = document.getElementById("chat-stream");
+  const emptyHero = document.getElementById("chat-empty-hero");
+  if (emptyHero) emptyHero.remove();
+
   streamEl.insertAdjacentHTML(
     "beforeend",
     renderChatMessageCard({ id: "NOW", role: "user", content: text })
@@ -635,7 +685,6 @@ async function sendChatMessage(promptText) {
 
   const btn = document.getElementById("btn-send-chat");
   btn.disabled = true;
-  btn.textContent = "RUNNING...";
   try {
     const res = await fetch("/api/chat", {
       method: "POST",
@@ -646,19 +695,17 @@ async function sendChatMessage(promptText) {
     state.streamingCardEl = null;
     if (data.steps && data.steps.length > 0) {
       const lastStep = data.steps[data.steps.length - 1];
-      document.getElementById("last-speed-badge").textContent = `${lastStep.tokens_per_sec} tok/s (${lastStep.vram_allocated_mib} MiB VRAM)`;
+      document.getElementById("last-speed-badge").textContent = `${lastStep.tokens_per_sec} tok/s`;
     }
     if (data.snapshot) {
       applySnapshot(data.snapshot);
     }
   } finally {
     btn.disabled = false;
-    btn.textContent = "EXECUTE →";
   }
-}
+};
 
 document.addEventListener("DOMContentLoaded", () => {
-  // Navigation Tabs
   document.querySelectorAll(".nav-tab").forEach((btn) => {
     btn.addEventListener("click", () => {
       document.querySelectorAll(".nav-tab").forEach((b) => b.classList.remove("active"));
@@ -669,12 +716,24 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   });
 
-  // Toggle Collapsible Right Context Panel
   document.getElementById("btn-toggle-context").addEventListener("click", () => {
     document.getElementById("context-sidebar").classList.toggle("collapsed");
   });
+  const closeCtx = document.getElementById("btn-close-context");
+  if (closeCtx) {
+    closeCtx.addEventListener("click", () => {
+      document.getElementById("context-sidebar").classList.add("collapsed");
+    });
+  }
 
-  // Context Panel Sliders & Save
+  const toggleNewAgent = document.getElementById("btn-toggle-new-agent");
+  if (toggleNewAgent) {
+    toggleNewAgent.addEventListener("click", () => {
+      const drawer = document.getElementById("new-agent-drawer");
+      drawer.style.display = drawer.style.display === "none" ? "flex" : "none";
+    });
+  }
+
   document.getElementById("ctx-temp-slider").addEventListener("input", (e) => {
     document.getElementById("ctx-temp-val").textContent = parseFloat(e.target.value).toFixed(2);
   });
@@ -692,18 +751,18 @@ document.addEventListener("DOMContentLoaded", () => {
         max_new_tokens: parseInt(document.getElementById("ctx-tokens-slider").value, 10),
       }),
     });
+    document.getElementById("context-sidebar").classList.add("collapsed");
     await refreshSnapshot();
   });
 
-  // Preset Mission Buttons & Chat Composer
   document.querySelectorAll(".preset-btn").forEach((b) => {
-    b.addEventListener("click", () => sendChatMessage(b.dataset.prompt));
+    b.addEventListener("click", () => window.sendChatMessage(b.dataset.prompt));
   });
-  document.getElementById("btn-send-chat").addEventListener("click", () => sendChatMessage());
+  document.getElementById("btn-send-chat").addEventListener("click", () => window.sendChatMessage());
   document.getElementById("chat-input").addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
-      sendChatMessage();
+      window.sendChatMessage();
     }
   });
   document.getElementById("btn-clear-chat").addEventListener("click", async () => {
@@ -711,7 +770,6 @@ document.addEventListener("DOMContentLoaded", () => {
     await refreshSnapshot();
   });
 
-  // Module 2: Create Agent Card & Add DAG Node
   document.getElementById("btn-create-agent").addEventListener("click", async () => {
     const name = document.getElementById("new-agent-name").value.trim() || "Autonomous Worker";
     const goal = document.getElementById("new-agent-goal").value.trim() || "Run `ast_repo_map` on `.` and summarize.";
@@ -722,6 +780,7 @@ document.addEventListener("DOMContentLoaded", () => {
     });
     document.getElementById("new-agent-name").value = "";
     document.getElementById("new-agent-goal").value = "";
+    document.getElementById("new-agent-drawer").style.display = "none";
     await refreshSnapshot();
   });
 
@@ -734,17 +793,11 @@ document.addEventListener("DOMContentLoaded", () => {
     await fetch("/api/dag/node", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        node_id,
-        title,
-        prompt: title,
-        depends_on,
-      }),
+      body: JSON.stringify({ node_id, title, prompt: title, depends_on }),
     });
     await refreshSnapshot();
   });
 
-  // Module 3: Knowledge Base Drag-and-Drop, Snippet Upload, Collection Create & Vector Search
   const dropzone = document.getElementById("kb-dropzone");
   const fileInput = document.getElementById("kb-file-input");
   dropzone.addEventListener("click", () => fileInput.click());
@@ -824,18 +877,17 @@ document.addEventListener("DOMContentLoaded", () => {
       .map(
         (r) => `
         <div class="dag-node-card">
-          <div style="display:flex;justify-content:space-between;font-family:var(--font-mono);font-size:11px;color:var(--accent-emerald);">
-            <span>${escapeHtml(r.doc_name)} (chunk #${r.chunk_index})</span>
-            <span>Cosine Similarity: ${r.similarity.toFixed(4)}</span>
+          <div style="display:flex;justify-content:space-between;font-family:var(--font-mono);font-size:11px;color:var(--status-ok);">
+            <span>${escapeHtml(r.doc_name)} &middot; chunk #${r.chunk_index}</span>
+            <span>Similarity ${r.similarity.toFixed(4)}</span>
           </div>
-          <div style="font-size:12px;margin-top:4px;color:var(--text-primary);">${escapeHtml(r.content)}</div>
+          <div style="font-size:12.5px;margin-top:4px;color:var(--text-primary);">${formatInlineCode(r.content.replace(/^#+\s*/gm, ""))}</div>
         </div>
       `
       )
       .join("");
   });
 
-  // Module 4: Save Integrations Panel
   document.getElementById("btn-save-integrations").addEventListener("click", async () => {
     await fetch("/api/integrations", {
       method: "POST",
@@ -860,7 +912,6 @@ document.addEventListener("DOMContentLoaded", () => {
     await refreshSnapshot();
   });
 
-  // Module 5: Workbenches (Terminal & Browser Vision)
   document.getElementById("btn-run-term").addEventListener("click", async () => {
     const command = document.getElementById("term-cmd-input").value.trim();
     if (!command) return;
@@ -876,13 +927,12 @@ document.addEventListener("DOMContentLoaded", () => {
     await fetch("/api/workbenches/vision", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ query: "Feral Command Center UI", url: location.origin }),
+      body: JSON.stringify({ query: "Feral Studio UI", url: location.origin }),
     });
     await refreshSnapshot();
   });
 
-  // Render synchronous boot state immediately so zero-latency viewports & headless Chrome
-  // show all cards, DAG nodes, ChromaDB collections, and RTX 5070 Ti Cookbook before fetch resolves
+  // Render synchronous boot state so immediate viewports & screenshots have populated data
   applySnapshot({
     chat_hub: {
       messages: [],
@@ -902,7 +952,8 @@ document.addEventListener("DOMContentLoaded", () => {
         max_context_tokens: 4096,
         trigger_ratio: 0.75,
         compaction_count: 0,
-        agent_state_markdown: "# AGENT_STATE.md — Feral Pinned Working Memory\n- Active Goal: Diagnose & patch checkout discount microservice\n- Modified Files: `src/discounts.py`\n- Compaction Pass: #0 (75% trigger active)",
+        agent_state_markdown:
+          "# AGENT_STATE.md\n- Active Goal: Diagnose & patch checkout discount microservice\n- Modified Files: `src/discounts.py`",
       },
     },
     agents_board: {
@@ -910,7 +961,7 @@ document.addEventListener("DOMContentLoaded", () => {
         {
           agent_id: "agent-01",
           name: "Repo Architect",
-          goal: "Map Python AST symbols across `src/` and `tests/` and identify bug hotspots.",
+          goal: "Map Python AST symbols across src/ and tests/ and isolate bug hotspots.",
           status: "Completed",
           grid_col: 0,
           grid_row: 0,
@@ -919,10 +970,9 @@ document.addEventListener("DOMContentLoaded", () => {
           child_context_tokens: 412,
           parent_summary_tokens: 38,
           console_log: [
-            "[INIT] Agent card `Repo Architect` initialized.",
-            "[THINK] Running `ast_repo_map` on workspace root to locate discount calculation.",
-            "[TOOL] ast_repo_map({\"directory\": \".\"})",
-            "[RESULT] Mapped `src/discounts.py::apply_coupon` and `src/checkout.py::checkout_total`.",
+            "Initialized Repo Architect",
+            "Running ast_repo_map on workspace root…",
+            "Mapped src/discounts.py::apply_coupon and src/checkout.py::checkout_total",
           ],
         },
         {
@@ -937,16 +987,15 @@ document.addEventListener("DOMContentLoaded", () => {
           child_context_tokens: 451,
           parent_summary_tokens: 42,
           console_log: [
-            "[INIT] Agent card `Patch Surgeon` initialized.",
-            "[THINK] Inspecting `src/discounts.py` lines 1-5 and patching `apply_coupon`.",
-            "[TOOL] apply_diff_patch({\"path\": \"src/discounts.py\"})",
-            "[OBS] PATCH APPLIED & SYNTAX VERIFIED (`src/discounts.py`) [exit_code=0]",
+            "Inspecting src/discounts.py lines 1–5",
+            "Applied surgical patch to apply_coupon()",
+            "Syntax verified (exit_code=0)",
           ],
         },
         {
           agent_id: "agent-03",
-          name: "Research & Docs Scout",
-          goal: "Index technical specs into ChromaDB/SQLite collections and capture headless Chrome vision.",
+          name: "Research Scout",
+          goal: "Index technical specs into local vector clusters and capture browser frames.",
           status: "Idle",
           grid_col: 2,
           grid_row: 0,
@@ -955,20 +1004,20 @@ document.addEventListener("DOMContentLoaded", () => {
           child_context_tokens: 0,
           parent_summary_tokens: 0,
           console_log: [
-            "[INIT] Connected to local vector knowledge base (384-dim L2 cosine retrieval).",
-            "[READY] Standing by for `.txt`, `.md`, `.pdf` ingestion or `web_research`.",
+            "Connected to 384-dim cosine vector store",
+            "Standing by for document ingestion or web_research",
           ],
         },
       ],
       dag: {
-        goal: "Diagnose, patch, and verify checkout discount microservice",
+        goal: "Diagnose, patch, and verify checkout microservice",
         progress_pct: 100.0,
         completed_nodes: 3,
         total_nodes: 3,
         nodes: [
-          { node_id: "step-1-map", title: "AST Repository Mapping", assigned_agent: "Repo Architect", status: "COMPLETED", dependencies: [] },
-          { node_id: "step-2-patch", title: "Surgical Diff Patch on `src/discounts.py`", assigned_agent: "Patch Surgeon", status: "COMPLETED", dependencies: ["step-1-map"] },
-          { node_id: "step-3-verify", title: "Unit Test & Green Git Checkpoint", assigned_agent: "Patch Surgeon", status: "COMPLETED", dependencies: ["step-2-patch"] },
+          { node_id: "step-1-map", title: "AST repository mapping", assigned_agent: "Repo Architect", status: "COMPLETED", dependencies: [] },
+          { node_id: "step-2-patch", title: "Patch src/discounts.py", assigned_agent: "Patch Surgeon", status: "COMPLETED", dependencies: ["step-1-map"] },
+          { node_id: "step-3-verify", title: "Verify unit tests & commit", assigned_agent: "Patch Surgeon", status: "COMPLETED", dependencies: ["step-2-patch"] },
         ],
       },
     },
@@ -977,7 +1026,7 @@ document.addEventListener("DOMContentLoaded", () => {
         {
           collection_id: "feral-core-specs",
           name: "Feral Architecture & Cookbook",
-          description: "Core engineering specifications for Qwen3.5-9B DoRA, GRPO rewards, and Phase 6 self-healing.",
+          description: "Specifications for Qwen3.5-9B DoRA, GRPO verifiable rewards, and Phase 6 self-healing.",
           document_count: 2,
           chunk_count: 4,
           embedding_dim: 384,
@@ -1017,7 +1066,7 @@ document.addEventListener("DOMContentLoaded", () => {
         gpu_temp_celsius: 46.0,
         gpu_power_watts: 62.4,
         cookbook_recommendations: {
-          active_precision_recipe: "4-bit NF4 + DoubleQuant + BF16 Compute + Fast DoRA Norm Fusion (7.29x speedup)",
+          active_precision_recipe: "4-bit NF4 + DoubleQuant + BF16 + Fast DoRA Norm Fusion (7.29x speedup)",
           max_safe_context_tokens: 8192,
           compactor_trigger_tokens: 3072,
           gguf_artifact: {
@@ -1033,7 +1082,8 @@ document.addEventListener("DOMContentLoaded", () => {
         {
           patch_id: 1,
           path: "src/discounts.py",
-          unified_diff: "--- a/src/discounts.py\n+++ b/src/discounts.py\n@@ -1,3 +1,3 @@\n def apply_coupon(price: float, percent_off: float) -> float:\n-    return round(price * (percent_off / 100.0), 2)\n+    return round(price * (1.0 - percent_off / 100.0), 2)",
+          unified_diff:
+            "--- a/src/discounts.py\n+++ b/src/discounts.py\n@@ -1,3 +1,3 @@\n def apply_coupon(price: float, percent_off: float) -> float:\n-    return round(price * (percent_off / 100.0), 2)\n+    return round(price * (1.0 - percent_off / 100.0), 2)",
         },
       ],
       git_time_travel: {
@@ -1042,24 +1092,31 @@ document.addEventListener("DOMContentLoaded", () => {
         max_strikes: 3,
         checkpoints: [
           { checkpoint_id: 1, short_sha: "init001", label: "Initial workspace baseline", verified_green: true },
-          { checkpoint_id: 2, short_sha: "green02", label: "Verified green after run_powershell", verified_green: true },
+          { checkpoint_id: 2, short_sha: "green02", label: "Verified green after unit tests", verified_green: true },
         ],
       },
       terminal_history: [
-        { cwd: "E:\\Qwen3.5 9b\\outputs\\command_center_workspace", command: "python -m unittest discover -s tests", output: "..\n----------------------------------------------------------------------\nRan 2 tests in 0.002s\n\nOK", exit_code: 0 },
+        {
+          cwd: "workspace",
+          command: "python -m unittest discover -s tests",
+          output: "..\n----------------------------------------------------------------------\nRan 2 tests in 0.002s\n\nOK",
+          exit_code: 0,
+        },
       ],
       vision_frames: [],
       loop_watchdog: { current_temperature: 0.0 },
     },
   });
 
-  // Support ?tab=agents|kb|integrations|workbenches deep-linking
   const params = new URLSearchParams(location.search);
   const tabParam = params.get("tab");
   if (tabParam) {
     const targetId = tabParam.startsWith("view-") ? tabParam : `view-${tabParam}`;
     const tabBtn = document.querySelector(`.nav-tab[data-target="${targetId}"]`);
     if (tabBtn) tabBtn.click();
+  }
+  if (params.get("panel") === "context") {
+    document.getElementById("context-sidebar").classList.remove("collapsed");
   }
 
   refreshSnapshot();
