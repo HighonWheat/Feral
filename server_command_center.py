@@ -174,6 +174,12 @@ class ChatRequest(BaseModel):
     message: str
     max_steps: int = 5
     reset_session: bool = False
+    thinking_mode: Optional[str] = None  # "deep" | "fast" | None
+
+
+class SlashToolRequest(BaseModel):
+    name: str
+    arguments: Dict[str, Any] = {}
 
 
 class CreateAgentCardRequest(BaseModel):
@@ -304,6 +310,7 @@ class FeralCommandCenter:
         )
 
         self.active_mission_id = "mission-default"
+        self._fallback_config = GenerationConfigState()
         self.chat_messages: List[Dict[str, str]] = [
             {"role": "system", "content": SYSTEM_FERAL}
         ]
@@ -436,7 +443,7 @@ class FeralCommandCenter:
             # 1. The Chat Interface (Main Hub) + Right Sidebar ("Context Panel")
             "chat_hub": {
                 "messages": self.chat_ui_log[-60:],
-                "context_panel": base_snap["context_panel"] or asdict(GenerationConfigState()),
+                "context_panel": base_snap["context_panel"] or asdict(self._fallback_config),
                 "available_models": base_snap["available_models"],
                 "compaction": {
                     "active_tokens": self.compactor.count_messages_tokens(self.chat_messages),
@@ -471,14 +478,20 @@ class FeralCommandCenter:
             },
         }
 
-    def execute_chat_mission(self, user_message: str, max_steps: int = 5, reset_session: bool = False) -> Dict[str, Any]:
+    def execute_chat_mission(
+        self,
+        user_message: str,
+        max_steps: int = 5,
+        reset_session: bool = False,
+        thinking_mode: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """
         Executes a user prompt or autonomous multi-step coding mission through `FeralLLMClient`,
         streaming tokens over WebSocket and enforcing `LoopWatchdog`, `ContextCompactor`, and
         `GitTimeTravelManager`.
         """
         if self.host.llm is None:
-            raise RuntimeError("FeralLLMClient is not loaded on cuda:0")
+            raise RuntimeError("FeralLLMClient is not loaded on cuda:0 (server started with --no-llm)")
 
         with self._inference_lock:
             if reset_session:
@@ -493,7 +506,23 @@ class FeralCommandCenter:
             if self.chat_messages and self.chat_messages[0].get("role") == "system":
                 self.chat_messages[0]["content"] = self.host.llm.config_state.system_prompt
 
-            self.chat_messages.append({"role": "user", "content": user_message})
+            model_user_content = user_message
+            turn_max_tokens: Optional[int] = None
+            if thinking_mode == "deep":
+                model_user_content = (
+                    "[DEEP THINK MODE: Reason thoroughly step-by-step inside <think>...</think>, "
+                    "checking edge cases and invariants before selecting a tool or answering.]\n\n"
+                    f"{user_message}"
+                )
+                turn_max_tokens = max(self.host.llm.config_state.max_new_tokens, 1024)
+            elif thinking_mode == "fast":
+                model_user_content = (
+                    "[FAST MODE: Keep <think> brief (1-2 sentences) and act or answer directly.]\n\n"
+                    f"{user_message}"
+                )
+                turn_max_tokens = min(self.host.llm.config_state.max_new_tokens, 256)
+
+            self.chat_messages.append({"role": "user", "content": model_user_content})
             user_entry = {
                 "id": len(self.chat_ui_log) + 1,
                 "role": "user",
@@ -521,7 +550,11 @@ class FeralCommandCenter:
                 )
 
                 # 3. Stream assistant tokens live
-                gen = self.host.llm.stream_turn(self.chat_messages, temperature=active_temp)
+                gen = self.host.llm.stream_turn(
+                    self.chat_messages,
+                    temperature=active_temp,
+                    max_new_tokens=turn_max_tokens,
+                )
                 parsed_turn = None
                 try:
                     while True:
@@ -684,21 +717,37 @@ def create_command_center_app(center: FeralCommandCenter) -> FastAPI:
     # --- Module 1: Chat Hub & Collapsible Context Panel ---
     @app.post("/api/context")
     async def api_update_context(req: ContextPanelUpdateRequest) -> Dict[str, Any]:
-        if center.host.llm is None:
-            raise HTTPException(status_code=503, detail="LLM not loaded")
-        updated = center.host.llm.update_context_panel(
-            model_id=req.model_id,
-            system_prompt=req.system_prompt,
-            temperature=req.temperature,
-            top_p=req.top_p,
-            max_new_tokens=req.max_new_tokens,
-        )
-        payload = asdict(updated)
+        if center.host.llm is not None:
+            updated = center.host.llm.update_context_panel(
+                model_id=req.model_id,
+                system_prompt=req.system_prompt,
+                temperature=req.temperature,
+                top_p=req.top_p,
+                max_new_tokens=req.max_new_tokens,
+            )
+            payload = asdict(updated)
+        else:
+            if req.model_id is not None:
+                center._fallback_config.model_id = req.model_id
+            if req.system_prompt is not None:
+                center._fallback_config.system_prompt = req.system_prompt
+            if req.temperature is not None:
+                center._fallback_config.temperature = float(req.temperature)
+            if req.top_p is not None:
+                center._fallback_config.top_p = float(req.top_p)
+            if req.max_new_tokens is not None:
+                center._fallback_config.max_new_tokens = int(req.max_new_tokens)
+            payload = asdict(center._fallback_config)
         center.broadcast_event({"type": "context_updated", "context_panel": payload})
         return {"status": "ok", "context_panel": payload}
 
     @app.post("/api/chat")
     async def api_chat(req: ChatRequest) -> Dict[str, Any]:
+        if center.host.llm is None:
+            raise HTTPException(
+                status_code=503,
+                detail="Model weights are not loaded (--no-llm mode). Restart without --no-llm for GPU generation, or use /map, /run, /research, /kb, /compact, /rollback, /clear.",
+            )
         loop = asyncio.get_running_loop()
         result = await loop.run_in_executor(
             None,
@@ -706,9 +755,49 @@ def create_command_center_app(center: FeralCommandCenter) -> FastAPI:
                 user_message=req.message,
                 max_steps=req.max_steps,
                 reset_session=req.reset_session,
+                thinking_mode=req.thinking_mode,
             ),
         )
         return result
+
+    @app.post("/api/chat/compact")
+    async def api_chat_compact() -> Dict[str, Any]:
+        before_tok = center.compactor.count_messages_tokens(center.chat_messages)
+        old_ratio = center.compactor.trigger_ratio
+        try:
+            center.compactor.trigger_ratio = 0.01
+            center.chat_messages, meta = center.compactor.maybe_compact(center.chat_messages)
+        finally:
+            center.compactor.trigger_ratio = old_ratio
+        after_tok = center.compactor.count_messages_tokens(center.chat_messages)
+        center.compactor.save_agent_state_md()
+        return {
+            "status": "compacted",
+            "tokens_before": before_tok,
+            "tokens_after": after_tok,
+            "meta": meta,
+            "snapshot": center.get_full_snapshot(),
+        }
+
+    @app.post("/api/slash/tool")
+    async def api_slash_tool(req: SlashToolRequest) -> Dict[str, Any]:
+        try:
+            out = center.host.dispatch_tool(req.name, req.arguments)
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        entry = {
+            "id": len(center.chat_ui_log) + 1,
+            "role": "assistant",
+            "think": "",
+            "tool_call": {"name": req.name, "arguments": req.arguments},
+            "tool_observation": out,
+            "content": f"Executed `/{req.name}` directly via MCP.",
+            "tokens_per_sec": 0.0,
+            "vram_allocated_mib": 0.0,
+            "timestamp": time.time(),
+        }
+        center.chat_ui_log.append(entry)
+        return {"status": "ok", "output": out, "entry": entry, "snapshot": center.get_full_snapshot()}
 
     @app.post("/api/chat/clear")
     async def api_chat_clear() -> Dict[str, Any]:

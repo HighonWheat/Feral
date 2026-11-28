@@ -8,6 +8,10 @@ const state = {
   streamingThinkText: "",
   streamingAnswerText: "",
   draggedAgentId: null,
+  thinkingMode: null, // null | "deep" | "fast"
+  slashOpen: false,
+  slashFiltered: [],
+  slashIndex: 0,
 };
 
 function escapeHtml(str) {
@@ -662,24 +666,508 @@ function handleStreamingToken(msg) {
   streamEl.scrollTop = streamEl.scrollHeight;
 }
 
-window.sendChatMessage = async function (promptText) {
-  const text = (promptText ?? document.getElementById("chat-input").value).trim();
-  if (!text) return;
+/* ==========================================================================
+   SLASH COMMAND PALETTE (Discord / Antigravity Style)
+   ========================================================================== */
+const SLASH_ICONS = {
+  think: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a7 7 0 0 1 7 7c0 2.38-1.19 4.47-3 5.74V17a2 2 0 0 1-2 2h-4a2 2 0 0 1-2-2v-2.26C6.19 13.47 5 11.38 5 9a7 7 0 0 1 7-7z"/><line x1="9" y1="22" x2="15" y2="22"/></svg>',
+  fast: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>',
+  fix: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>',
+  map: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg>',
+  run: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>',
+  research: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>',
+  kb: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>',
+  agent: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/></svg>',
+  compact: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/></svg>',
+  model: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/></svg>',
+  rollback: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></svg>',
+  clear: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>',
+};
 
-  // Switch to Chat tab if invoked from left-rail quick tasks
-  const chatTabBtn = document.querySelector('.nav-tab[data-target="view-chat"]');
-  if (chatTabBtn && !chatTabBtn.classList.contains("active")) {
-    chatTabBtn.click();
+const SLASH_COMMANDS = [
+  {
+    name: "think",
+    argHint: "[prompt]",
+    desc: "Deep step-by-step <think> reasoning (1,024 token budget) or toggle Deep Think mode",
+    category: "Reasoning",
+    icon: SLASH_ICONS.think,
+    instantIfNoArgs: false,
+    keywords: "reasoning chain of thought deep cot brain",
+  },
+  {
+    name: "fast",
+    argHint: "[prompt]",
+    desc: "Concise low-latency response mode (256 token cap, brief <think>)",
+    category: "Reasoning",
+    icon: SLASH_ICONS.fast,
+    instantIfNoArgs: false,
+    keywords: "quick speed concise direct turbo",
+  },
+  {
+    name: "fix",
+    argHint: "[file or test]",
+    desc: "Autonomous inspect, surgical diff patch, and PowerShell unittest loop",
+    category: "Engineering",
+    icon: SLASH_ICONS.fix,
+    instantIfNoArgs: false,
+    keywords: "debug patch bug repair unittest",
+  },
+  {
+    name: "map",
+    argHint: "[directory]",
+    desc: "Extract Python AST classes and functions across the workspace",
+    category: "Tools",
+    icon: SLASH_ICONS.map,
+    instantIfNoArgs: false,
+    keywords: "ast repo symbols structure files",
+  },
+  {
+    name: "run",
+    argHint: "<command>",
+    desc: "Execute a command in the stateful Windows PowerShell session",
+    category: "Tools",
+    icon: SLASH_ICONS.run,
+    instantIfNoArgs: false,
+    keywords: "powershell terminal shell cli execute",
+  },
+  {
+    name: "research",
+    argHint: "<query or url>",
+    desc: "Search local docs, SearXNG, or extract clean Markdown from a URL",
+    category: "Tools",
+    icon: SLASH_ICONS.research,
+    instantIfNoArgs: false,
+    keywords: "web browser docs search scrape url",
+  },
+  {
+    name: "kb",
+    argHint: "<question>",
+    desc: "Run 384-dim cosine similarity search across your vector knowledge base",
+    category: "Memory",
+    icon: SLASH_ICONS.kb,
+    instantIfNoArgs: false,
+    keywords: "rag vectors chromadb embeddings documents",
+  },
+  {
+    name: "agent",
+    argHint: "<goal>",
+    desc: "Spawn an isolated autonomous sub-agent card sharing GPU weights",
+    category: "Agents",
+    icon: SLASH_ICONS.agent,
+    instantIfNoArgs: false,
+    keywords: "subagent worker board spawn autonomous",
+  },
+  {
+    name: "compact",
+    argHint: "",
+    desc: "Compress older conversation turns and pin state to AGENT_STATE.md",
+    category: "Memory",
+    icon: SLASH_ICONS.compact,
+    instantIfNoArgs: true,
+    keywords: "summarize memory context tokens compress",
+  },
+  {
+    name: "model",
+    argHint: "[grpo | sft | gguf | base]",
+    desc: "Switch active local checkpoint or open Context & tuning drawer",
+    category: "Workspace",
+    icon: SLASH_ICONS.model,
+    instantIfNoArgs: false,
+    keywords: "checkpoint qwen dora gguf context tuning",
+  },
+  {
+    name: "rollback",
+    argHint: "[checkpoint_id]",
+    desc: "Git time-travel workspace back to the last verified green commit",
+    category: "Workspace",
+    icon: SLASH_ICONS.rollback,
+    instantIfNoArgs: true,
+    keywords: "git undo revert reset checkpoint",
+  },
+  {
+    name: "clear",
+    argHint: "",
+    desc: "Start a fresh thread and reset the Loop Watchdog",
+    category: "Workspace",
+    icon: SLASH_ICONS.clear,
+    instantIfNoArgs: true,
+    keywords: "reset new chat clean wipe",
+  },
+];
+
+function setThinkingMode(mode) {
+  state.thinkingMode = mode;
+  const slot = document.getElementById("active-mode-pill-slot");
+  if (!slot) return;
+  if (!mode) {
+    slot.innerHTML = "";
+    return;
+  }
+  const label = mode === "deep" ? "Deep Think · 1024 tok" : "Fast Mode · 256 tok";
+  slot.innerHTML = `
+    <span class="active-mode-pill">
+      <span>/${mode === "deep" ? "think" : "fast"} &middot; ${label}</span>
+      <button type="button" title="Clear mode" onclick="clearThinkingMode()">&times;</button>
+    </span>
+  `;
+}
+
+window.clearThinkingMode = function () {
+  setThinkingMode(null);
+};
+
+function appendChatStatusCard(title, markdownBody) {
+  const streamEl = document.getElementById("chat-stream");
+  const emptyHero = document.getElementById("chat-empty-hero");
+  if (emptyHero) emptyHero.remove();
+  streamEl.insertAdjacentHTML(
+    "beforeend",
+    `
+      <div class="msg-card assistant">
+        <div class="assistant-meta">
+          <strong style="color:var(--accent);font-weight:600;">${escapeHtml(title)}</strong>
+        </div>
+        <div class="md-content">${renderMarkdownWithCodeBlocks(markdownBody)}</div>
+      </div>
+    `
+  );
+  streamEl.scrollTop = streamEl.scrollHeight;
+}
+
+function updateSlashMenuFromInput() {
+  const input = document.getElementById("chat-input");
+  const val = input.value;
+  // Open menu when input starts with `/` and user is still typing the command token (no space yet)
+  const match = val.match(/^\/([a-zA-Z0-9_-]*)$/);
+  if (!match) {
+    closeSlashMenu();
+    return;
+  }
+  const q = match[1].toLowerCase();
+  const prefixMatches = SLASH_COMMANDS.filter((c) => c.name.startsWith(q));
+  const keywordMatches = SLASH_COMMANDS.filter(
+    (c) => !c.name.startsWith(q) && (c.desc.toLowerCase().includes(q) || c.keywords.includes(q))
+  );
+  const filtered = [...prefixMatches, ...keywordMatches];
+  if (filtered.length === 0) {
+    closeSlashMenu();
+    return;
+  }
+  state.slashFiltered = filtered;
+  state.slashIndex = Math.min(state.slashIndex, filtered.length - 1);
+  state.slashOpen = true;
+  renderSlashMenu();
+}
+
+function renderSlashMenu() {
+  const menuEl = document.getElementById("slash-menu");
+  const listEl = document.getElementById("slash-list");
+  if (!menuEl || !listEl) return;
+  if (!state.slashOpen || state.slashFiltered.length === 0) {
+    menuEl.classList.add("hidden");
+    return;
+  }
+  menuEl.classList.remove("hidden");
+  listEl.innerHTML = state.slashFiltered
+    .map(
+      (cmd, idx) => `
+      <div class="slash-item ${idx === state.slashIndex ? "active" : ""}"
+           role="option"
+           aria-selected="${idx === state.slashIndex}"
+           data-slash-idx="${idx}"
+           onmouseenter="onSlashHover(${idx})"
+           onmousedown="onSlashPick(event, ${idx})">
+        <div class="slash-item-left">
+          <div class="slash-icon">${cmd.icon}</div>
+          <div style="min-width:0;">
+            <div class="slash-cmd-line">
+              <span class="slash-cmd-name">/${escapeHtml(cmd.name)}</span>
+              ${cmd.argHint ? `<span class="slash-cmd-arg">${escapeHtml(cmd.argHint)}</span>` : ""}
+            </div>
+            <div class="slash-cmd-desc">${escapeHtml(cmd.desc)}</div>
+          </div>
+        </div>
+        <span class="slash-cat-pill">${escapeHtml(cmd.category)}</span>
+      </div>
+    `
+    )
+    .join("");
+
+  const activeRow = listEl.querySelector(".slash-item.active");
+  if (activeRow) {
+    activeRow.scrollIntoView({ block: "nearest" });
+  }
+}
+
+window.onSlashHover = function (idx) {
+  state.slashIndex = idx;
+  const listEl = document.getElementById("slash-list");
+  if (!listEl) return;
+  listEl.querySelectorAll(".slash-item").forEach((el, i) => {
+    el.classList.toggle("active", i === idx);
+  });
+};
+
+window.onSlashPick = function (ev, idx) {
+  ev.preventDefault();
+  applySlashSelection(idx, true);
+};
+
+function closeSlashMenu() {
+  state.slashOpen = false;
+  const menuEl = document.getElementById("slash-menu");
+  if (menuEl) menuEl.classList.add("hidden");
+}
+
+function applySlashSelection(idx, allowInstantRun) {
+  const cmd = state.slashFiltered[idx];
+  if (!cmd) return;
+  const input = document.getElementById("chat-input");
+  closeSlashMenu();
+
+  if (allowInstantRun && cmd.instantIfNoArgs) {
+    input.value = "";
+    executeSlashCommand(`/${cmd.name}`);
+    return;
+  }
+  input.value = `/${cmd.name} `;
+  input.focus();
+}
+
+async function executeSlashCommand(rawText) {
+  const m = rawText.match(/^\/([a-zA-Z0-9_-]+)(?:\s+([\s\S]*))?$/);
+  if (!m) return false;
+  const cmdName = m[1].toLowerCase();
+  const argText = (m[2] || "").trim();
+
+  // 1. /clear
+  if (cmdName === "clear") {
+    setThinkingMode(null);
+    await fetch("/api/chat/clear", { method: "POST" });
+    await refreshSnapshot();
+    return true;
   }
 
-  document.getElementById("chat-input").value = "";
+  // 2. /compact
+  if (cmdName === "compact") {
+    const res = await fetch("/api/chat/compact", { method: "POST" });
+    const data = await res.json();
+    if (data.snapshot) applySnapshot(data.snapshot);
+    appendChatStatusCard(
+      "/compact · Context compacted",
+      `Pinned working memory saved to \`AGENT_STATE.md\` (\`${data.tokens_before}\` → \`${data.tokens_after}\` tokens).`
+    );
+    return true;
+  }
+
+  // 3. /think [prompt]
+  if (cmdName === "think") {
+    setThinkingMode("deep");
+    await fetch("/api/context", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ max_new_tokens: 1024 }),
+    });
+    if (!argText) {
+      await refreshSnapshot();
+      appendChatStatusCard(
+        "/think · Deep Think enabled",
+        "Extended `<think>...</think>` chain-of-thought reasoning is now **active** (`1,024` max output tokens)."
+      );
+      return true;
+    }
+    await dispatchLLMChat(argText, { maxSteps: 5, thinkingMode: "deep", displayUserText: `/think ${argText}` });
+    return true;
+  }
+
+  // 4. /fast [prompt]
+  if (cmdName === "fast") {
+    setThinkingMode("fast");
+    await fetch("/api/context", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ temperature: 0.0, max_new_tokens: 256 }),
+    });
+    if (!argText) {
+      await refreshSnapshot();
+      appendChatStatusCard(
+        "/fast · Fast Mode enabled",
+        "Switched to concise, low-latency decoding (`temperature: 0.00`, `256` max output tokens)."
+      );
+      return true;
+    }
+    await dispatchLLMChat(argText, { maxSteps: 4, thinkingMode: "fast", displayUserText: `/fast ${argText}` });
+    return true;
+  }
+
+  // 5. /fix [target]
+  if (cmdName === "fix") {
+    const targetDesc = argText || "the failing tests in `tests/`";
+    const fullPrompt = `Run \`python -m unittest discover -s tests\` with \`run_powershell\`, inspect ${targetDesc}, apply a surgical fix with \`apply_diff_patch\`, and re-run the tests to verify \`exit_code=0\`.`;
+    await dispatchLLMChat(fullPrompt, {
+      maxSteps: 6,
+      thinkingMode: "deep",
+      displayUserText: `/fix ${argText || "workspace tests"}`,
+    });
+    return true;
+  }
+
+  // 6. /map [directory]
+  if (cmdName === "map") {
+    const dir = argText || ".";
+    const res = await fetch("/api/slash/tool", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "ast_repo_map", arguments: { directory: dir } }),
+    });
+    const data = await res.json();
+    if (data.snapshot) applySnapshot(data.snapshot);
+    else appendChatStatusCard(`/map ${dir}`, "```text\n" + (data.output || "") + "\n```");
+    return true;
+  }
+
+  // 7. /run <command>
+  if (cmdName === "run") {
+    if (!argText) {
+      appendChatStatusCard("/run · Missing command", "Usage: `/run python -m unittest discover -s tests`");
+      return true;
+    }
+    const res = await fetch("/api/slash/tool", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "run_powershell", arguments: { command: argText } }),
+    });
+    const data = await res.json();
+    if (data.snapshot) applySnapshot(data.snapshot);
+    return true;
+  }
+
+  // 8. /research <query or url>
+  if (cmdName === "research") {
+    if (!argText) {
+      appendChatStatusCard("/research · Missing query", "Usage: `/research python unittest discover` or `/research https://example.com`");
+      return true;
+    }
+    const isUrl = /^https?:\/\//i.test(argText);
+    const res = await fetch("/api/slash/tool", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "web_research",
+        arguments: { query: argText, url: isUrl ? argText : "" },
+      }),
+    });
+    const data = await res.json();
+    if (data.snapshot) applySnapshot(data.snapshot);
+    return true;
+  }
+
+  // 9. /kb <question>
+  if (cmdName === "kb") {
+    if (!argText) {
+      document.querySelector('.nav-tab[data-target="view-kb"]')?.click();
+      return true;
+    }
+    const collection_id = document.getElementById("kb-target-collection")?.value || "feral-core-specs";
+    const res = await fetch("/api/kb/query", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ collection_id, query: argText, top_k: 3 }),
+    });
+    const data = await res.json();
+    const hits = data.results || [];
+    const formatted = hits.length
+      ? hits.map((h, i) => `**${i + 1}. \`${h.doc_name}\`** (similarity \`${h.similarity.toFixed(4)}\`)\n${h.content}`).join("\n\n")
+      : "No matching vector chunks found.";
+    appendChatStatusCard(`/kb · ${argText}`, formatted);
+    return true;
+  }
+
+  // 10. /agent <goal>
+  if (cmdName === "agent") {
+    if (!argText) {
+      document.querySelector('.nav-tab[data-target="view-agents"]')?.click();
+      return true;
+    }
+    const createRes = await fetch("/api/agents/create", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "Slash Worker", goal: argText }),
+    });
+    const created = await createRes.json();
+    const card = created.card;
+    await refreshSnapshot();
+    appendChatStatusCard(
+      `/agent · Created ${card.agent_id}`,
+      `Added autonomous card **${card.name}** (\`${card.agent_id}\`) on the **Agents** board with goal:\n\n${argText}`
+    );
+    return true;
+  }
+
+  // 11. /model [alias]
+  if (cmdName === "model" || cmdName === "context") {
+    if (!argText) {
+      document.getElementById("context-sidebar").classList.remove("collapsed");
+      return true;
+    }
+    const aliasMap = {
+      grpo: "Feral-Qwen3.5-9B-GRPO-DoRA",
+      sft: "Qwen3.5-9B-Feral-SFT-DoRA",
+      gguf: "feral-qwen3.5-9b-grpo-q4_k_m.gguf",
+      base: "Qwen3.5-9B-Base-ZeroShot",
+    };
+    const chosen = aliasMap[argText.toLowerCase()] || argText;
+    await fetch("/api/context", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model_id: chosen }),
+    });
+    await refreshSnapshot();
+    appendChatStatusCard("/model · Checkpoint updated", `Active model set to \`${chosen}\`.`);
+    return true;
+  }
+
+  // 12. /rollback [id]
+  if (cmdName === "rollback") {
+    const cps = state.snapshot?.workbenches?.git_time_travel?.checkpoints || [];
+    const target = argText || (cps.length ? cps[cps.length - 1].checkpoint_id : 1);
+    const res = await fetch("/api/workbenches/rollback-git", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ checkpoint_id_or_sha: target }),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      await refreshSnapshot();
+      appendChatStatusCard(
+        "/rollback · Workspace restored",
+        `Reverted working tree to checkpoint \`#${data.event.to_checkpoint_id}\` (\`${data.event.to_short_sha}\` — ${data.event.to_label}).`
+      );
+    } else {
+      appendChatStatusCard("/rollback · Failed", `Checkpoint \`${target}\` was not found.`);
+    }
+    return true;
+  }
+
+  appendChatStatusCard(
+    `Unknown command /${cmdName}`,
+    "Type `/` to browse available commands (`/think`, `/fast`, `/fix`, `/map`, `/run`, `/research`, `/kb`, `/agent`, `/compact`, `/model`, `/rollback`, `/clear`)."
+  );
+  return true;
+}
+
+async function dispatchLLMChat(message, opts = {}) {
+  const maxSteps = opts.maxSteps || 5;
+  const thinkingMode = opts.thinkingMode ?? state.thinkingMode;
+  const displayUserText = opts.displayUserText || message;
+
   const streamEl = document.getElementById("chat-stream");
   const emptyHero = document.getElementById("chat-empty-hero");
   if (emptyHero) emptyHero.remove();
 
   streamEl.insertAdjacentHTML(
     "beforeend",
-    renderChatMessageCard({ id: "NOW", role: "user", content: text })
+    renderChatMessageCard({ id: "NOW", role: "user", content: displayUserText })
   );
   streamEl.scrollTop = streamEl.scrollHeight;
 
@@ -689,10 +1177,18 @@ window.sendChatMessage = async function (promptText) {
     const res = await fetch("/api/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ message: text, max_steps: 5 }),
+      body: JSON.stringify({
+        message,
+        max_steps: maxSteps,
+        thinking_mode: thinkingMode,
+      }),
     });
     const data = await res.json();
     state.streamingCardEl = null;
+    if (!res.ok) {
+      appendChatStatusCard("Engine notice", data.detail || "Unable to complete generation.");
+      return;
+    }
     if (data.steps && data.steps.length > 0) {
       const lastStep = data.steps[data.steps.length - 1];
       document.getElementById("last-speed-badge").textContent = `${lastStep.tokens_per_sec} tok/s`;
@@ -703,6 +1199,28 @@ window.sendChatMessage = async function (promptText) {
   } finally {
     btn.disabled = false;
   }
+}
+
+window.sendChatMessage = async function (promptText) {
+  const text = (promptText ?? document.getElementById("chat-input").value).trim();
+  if (!text) return;
+
+  closeSlashMenu();
+
+  // Switch to Chat tab if invoked from left-rail quick tasks
+  const chatTabBtn = document.querySelector('.nav-tab[data-target="view-chat"]');
+  if (chatTabBtn && !chatTabBtn.classList.contains("active")) {
+    chatTabBtn.click();
+  }
+
+  document.getElementById("chat-input").value = "";
+
+  if (text.startsWith("/")) {
+    const handled = await executeSlashCommand(text);
+    if (handled) return;
+  }
+
+  await dispatchLLMChat(text);
 };
 
 document.addEventListener("DOMContentLoaded", () => {
@@ -759,10 +1277,78 @@ document.addEventListener("DOMContentLoaded", () => {
     b.addEventListener("click", () => window.sendChatMessage(b.dataset.prompt));
   });
   document.getElementById("btn-send-chat").addEventListener("click", () => window.sendChatMessage());
-  document.getElementById("chat-input").addEventListener("keydown", (e) => {
+
+  const chatInputEl = document.getElementById("chat-input");
+  chatInputEl.addEventListener("input", () => {
+    state.slashIndex = 0;
+    updateSlashMenuFromInput();
+  });
+
+  chatInputEl.addEventListener("keydown", (e) => {
+    if (state.slashOpen) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        state.slashIndex = (state.slashIndex + 1) % state.slashFiltered.length;
+        renderSlashMenu();
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        state.slashIndex = (state.slashIndex - 1 + state.slashFiltered.length) % state.slashFiltered.length;
+        renderSlashMenu();
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closeSlashMenu();
+        return;
+      }
+      if (e.key === "Tab") {
+        e.preventDefault();
+        applySlashSelection(state.slashIndex, false);
+        return;
+      }
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        const typed = chatInputEl.value.trim();
+        const selected = state.slashFiltered[state.slashIndex];
+        // If user already typed the exact command (e.g. `/think` or `/clear`) and hit Enter, execute immediately
+        if (selected && typed.toLowerCase() === `/${selected.name}`) {
+          closeSlashMenu();
+          window.sendChatMessage();
+        } else {
+          applySlashSelection(state.slashIndex, true);
+        }
+        return;
+      }
+    }
+
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       window.sendChatMessage();
+    }
+  });
+
+  const slashBtn = document.getElementById("btn-slash-trigger");
+  if (slashBtn) {
+    slashBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (state.slashOpen) {
+        closeSlashMenu();
+      } else {
+        if (!chatInputEl.value.startsWith("/")) {
+          chatInputEl.value = "/";
+        }
+        chatInputEl.focus();
+        state.slashIndex = 0;
+        updateSlashMenuFromInput();
+      }
+    });
+  }
+
+  document.addEventListener("click", (e) => {
+    if (state.slashOpen && !e.target.closest(".chat-composer")) {
+      closeSlashMenu();
     }
   });
   document.getElementById("btn-clear-chat").addEventListener("click", async () => {
@@ -1117,6 +1703,11 @@ document.addEventListener("DOMContentLoaded", () => {
   }
   if (params.get("panel") === "context") {
     document.getElementById("context-sidebar").classList.remove("collapsed");
+  }
+  if (params.get("slash") === "open") {
+    const chatInput = document.getElementById("chat-input");
+    chatInput.value = "/";
+    updateSlashMenuFromInput();
   }
 
   refreshSnapshot();

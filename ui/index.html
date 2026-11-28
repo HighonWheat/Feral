@@ -139,14 +139,29 @@
 
             <div class="composer-outer">
               <div class="chat-composer">
+                <!-- Discord / Antigravity Slash Command Popover -->
+                <div class="slash-menu hidden" id="slash-menu" role="listbox" aria-label="Slash commands">
+                  <div class="slash-menu-header">
+                    <span>Slash commands</span>
+                    <div class="slash-kbd-group">
+                      <span><kbd class="slash-kbd">&uarr;&darr;</kbd> navigate</span>
+                      <span><kbd class="slash-kbd">Tab</kbd> / <kbd class="slash-kbd">&crarr;</kbd> select</span>
+                      <span><kbd class="slash-kbd">Esc</kbd> close</span>
+                    </div>
+                  </div>
+                  <div class="slash-list" id="slash-list"></div>
+                </div>
+
                 <textarea
                   id="chat-input"
                   class="chat-input"
                   rows="2"
-                  placeholder="Ask Feral anything, inspect files, or run an autonomous coding task…"
+                  placeholder="Type / for commands, or ask Feral to inspect, patch, and verify code…"
                 ></textarea>
                 <div class="composer-bar">
                   <div class="composer-meta">
+                    <button type="button" class="slash-trigger-btn" id="btn-slash-trigger" title="Open slash commands (/)">/ Commands</button>
+                    <span id="active-mode-pill-slot"></span>
                     <span id="chat-token-gauge">184 / 4,096 tok</span>
                     <span class="token-inline-track">
                       <span class="progress-fill" id="chat-token-bar" style="display:block;width:5%;"></span>

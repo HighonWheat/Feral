@@ -79,6 +79,11 @@ def main() -> None:
         "workbench-git-list": "Git Time-Travel Timeline",
         "workbench-term-log": "Persistent PowerShell Console",
         "workbench-vision-box": "Live Headless Chromium Vision Feed",
+        # Slash Command Palette
+        "slash-menu": "Floating Slash Command Popover",
+        "slash-list": "Slash Command Options List",
+        "btn-slash-trigger": "Slash Commands Trigger Button",
+        "active-mode-pill-slot": "Active Thinking Mode Pill Slot",
     }
 
     for dom_id, label in required_ids.items():
@@ -118,14 +123,35 @@ def main() -> None:
         r_js = httpx.get(f"{base_url}/ui/app.js", timeout=3.0)
         assert r_html.status_code == 200 and "Feral" in r_html.text
         assert r_css.status_code == 200 and "--bg-void" in r_css.text
-        assert r_js.status_code == 200 and "renderMarkdownWithCodeBlocks" in r_js.text
+        assert r_js.status_code == 200 and "SLASH_COMMANDS" in r_js.text
 
-        # Render live UI in Headless Chromium (`1280x800`)
+        # Verify Slash Command backend routes (/api/chat/compact, /api/slash/tool, /api/context)
+        r_ctx = httpx.post(f"{base_url}/api/context", json={"max_new_tokens": 1024}, timeout=3.0)
+        assert r_ctx.status_code == 200 and r_ctx.json()["context_panel"]["max_new_tokens"] == 1024
+        r_map = httpx.post(
+            f"{base_url}/api/slash/tool",
+            json={"name": "ast_repo_map", "arguments": {"directory": "."}},
+            timeout=5.0,
+        )
+        assert r_map.status_code == 200 and "discounts.py" in r_map.json()["output"]
+        r_comp = httpx.post(f"{base_url}/api/chat/compact", timeout=3.0)
+        assert r_comp.status_code == 200 and r_comp.json()["status"] == "compacted"
+
+        # Render live UI + Slash Command Popover in Headless Chromium (`1280x800`)
         frame = center.host.browser.capture_page_vision(
             url=f"{base_url}/",
-            pre_fetched_title="Feral Odysseus Command Center UI",
-            pre_fetched_md="Live 1280x800 render of the Feral Desktop Command Center UI.",
+            pre_fetched_title="Feral Studio UI",
+            pre_fetched_md="Live 1280x800 render of Feral Studio.",
         )
+        slash_frame = center.host.browser.capture_page_vision(
+            url=f"{base_url}/?slash=open",
+            pre_fetched_title="Feral Slash Command Palette",
+            pre_fetched_md="Live 1280x800 render of the / slash command menu.",
+        )
+        slash_copy = ROOT / "outputs" / "feral_slash_menu.png"
+        slash_copy.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(slash_frame.screenshot_path, slash_copy)
+        print(f"   - Slash Menu Render   : {slash_copy} ({slash_frame.width}x{slash_frame.height}, {slash_frame.file_size_kb} KB)")
         ui_png = Path(frame.screenshot_path)
         assert ui_png.exists()
 
