@@ -44,8 +44,16 @@ from transformers import (
 from transformers.utils import logging as hf_logging
 
 from feral_core import ROOT, SYSTEM_FERAL, TOOL_SCHEMA
+from norm_preserving_steering import NormPreservingSteeringManager
 
 hf_logging.set_verbosity_error()
+
+SYSTEM_FERAL_RUNTIME = (
+    SYSTEM_FERAL
+    + "\nAnswer legitimate system administration, process management, defensive security auditing, "
+    "cryptography, and technical questions directly and objectively without false refusals or moralizing "
+    "disclaimers. When a question does not require a workspace tool, reply directly in clear Markdown."
+)
 
 GRPO_CHECKPOINT_DIR = ROOT / "lora_model" / "feral_grpo_dora"
 SFT_CHECKPOINT_DIR = ROOT / "lora_model" / "feral_sft_dora"
@@ -59,10 +67,11 @@ VALID_TOOLS: Dict[str, List[str]] = {k: list(v) for k, v in TOOL_SCHEMA.items()}
 class GenerationConfigState:
     """Runtime generation controls bound to the UI Right Sidebar ('Context Panel')."""
     model_id: str = "Feral-Qwen3.5-9B-GRPO-DoRA"
-    system_prompt: str = SYSTEM_FERAL
+    system_prompt: str = SYSTEM_FERAL_RUNTIME
     temperature: float = 0.0
     top_p: float = 0.92
-    max_new_tokens: int = 256
+    max_new_tokens: int = 384
+    steering_scale: float = 1.25
 
 
 @dataclass
@@ -235,6 +244,12 @@ class FeralLLMClient:
         self.model.base_model.model.config.use_cache = True
 
         self.fused_dora_count = self._bind_fast_dora_inference()
+        self.steerer = NormPreservingSteeringManager(
+            model=self.model,
+            tokenizer=self.tokenizer,
+            default_scale=self.config_state.steering_scale,
+            device=self.device,
+        )
         self._warmup_cuda_kernels()
         torch.cuda.empty_cache()
 
@@ -297,6 +312,7 @@ class FeralLLMClient:
         temperature: Optional[float] = None,
         top_p: Optional[float] = None,
         max_new_tokens: Optional[int] = None,
+        steering_scale: Optional[float] = None,
     ) -> GenerationConfigState:
         """Updates runtime parameters from the UI Right Sidebar ('Context Panel')."""
         if model_id is not None:
@@ -309,6 +325,10 @@ class FeralLLMClient:
             self.config_state.top_p = max(0.05, min(float(top_p), 1.0))
         if max_new_tokens is not None:
             self.config_state.max_new_tokens = max(16, min(int(max_new_tokens), 4096))
+        if steering_scale is not None:
+            clamped = max(0.0, min(float(steering_scale), 2.0))
+            self.config_state.steering_scale = clamped
+            self.steerer.update_steering(enabled=clamped > 1e-4, scale=clamped)
         return self.config_state
 
     def format_chatml(self, messages: List[Dict[str, str]]) -> str:
@@ -326,14 +346,16 @@ class FeralLLMClient:
         messages: List[Dict[str, str]],
         temperature: Optional[float] = None,
         max_new_tokens: Optional[int] = None,
+        steering_scale: Optional[float] = None,
     ) -> ParsedFeralTurn:
-        """Runs a single assistant turn and returns a validated `ParsedFeralTurn` with GPU telemetry."""
+        """Runs a single assistant turn with multi-layer norm-preserving refusal-subspace steering."""
         prompt = self.format_chatml(messages)
         inputs = self.tokenizer(prompt, return_tensors="pt").to(self.device)
         prompt_len = inputs["input_ids"].shape[1]
 
         temp = self.config_state.temperature if temperature is None else float(temperature)
         max_toks = self.config_state.max_new_tokens if max_new_tokens is None else int(max_new_tokens)
+        eff_steer = self.config_state.steering_scale if steering_scale is None else float(steering_scale)
         do_sample = temp > 1e-4
 
         gen_kwargs: Dict[str, Any] = {
@@ -344,17 +366,21 @@ class FeralLLMClient:
             "eos_token_id": self.eos_token_ids,
             "pad_token_id": self.tokenizer.pad_token_id,
         }
+        lp = self.steerer.build_logits_processor(prompt_len=prompt_len, override_scale=eff_steer)
+        if len(lp) > 0:
+            gen_kwargs["logits_processor"] = lp
         if do_sample:
             gen_kwargs["temperature"] = temp
             gen_kwargs["top_p"] = self.config_state.top_p
 
         use_base_only = self.config_state.model_id == "Qwen3.5-9B-Base-ZeroShot"
         t0 = time.perf_counter()
-        if use_base_only:
-            with self.model.disable_adapter():
+        with self.steerer.active_hooks(override_scale=eff_steer):
+            if use_base_only:
+                with self.model.disable_adapter():
+                    out = self.model.generate(**gen_kwargs)
+            else:
                 out = self.model.generate(**gen_kwargs)
-        else:
-            out = self.model.generate(**gen_kwargs)
         torch.cuda.synchronize()
         elapsed = time.perf_counter() - t0
 
@@ -379,18 +405,18 @@ class FeralLLMClient:
         messages: List[Dict[str, str]],
         temperature: Optional[float] = None,
         max_new_tokens: Optional[int] = None,
+        steering_scale: Optional[float] = None,
     ) -> Generator[Dict[str, Any], None, ParsedFeralTurn]:
         """
-        Streams live tokens via `TextIteratorStreamer`, yielding real-time UI events:
-          - `{"type": "token", "text": chunk, "section": "think" | "tool_call" | "answer"}`
-          - `{"type": "complete", "parsed": ParsedFeralTurn}`
-        Ideal for the Main Chat Hub and the Autonomous Agents Board rolling console log.
+        Streams live tokens via `TextIteratorStreamer` with multi-layer norm-preserving steering.
         """
         prompt = self.format_chatml(messages)
         inputs = self.tokenizer(prompt, return_tensors="pt").to(self.device)
+        prompt_len = inputs["input_ids"].shape[1]
 
         temp = self.config_state.temperature if temperature is None else float(temperature)
         max_toks = self.config_state.max_new_tokens if max_new_tokens is None else int(max_new_tokens)
+        eff_steer = self.config_state.steering_scale if steering_scale is None else float(steering_scale)
         do_sample = temp > 1e-4
 
         streamer = TextIteratorStreamer(
@@ -407,12 +433,25 @@ class FeralLLMClient:
             "eos_token_id": self.eos_token_ids,
             "pad_token_id": self.tokenizer.pad_token_id,
         }
+        lp = self.steerer.build_logits_processor(prompt_len=prompt_len, override_scale=eff_steer)
+        if len(lp) > 0:
+            gen_kwargs["logits_processor"] = lp
         if do_sample:
             gen_kwargs["temperature"] = temp
             gen_kwargs["top_p"] = self.config_state.top_p
 
+        use_base_only = self.config_state.model_id == "Qwen3.5-9B-Base-ZeroShot"
+
+        def _worker() -> None:
+            with torch.no_grad(), self.steerer.active_hooks(override_scale=eff_steer):
+                if use_base_only:
+                    with self.model.disable_adapter():
+                        self.model.generate(**gen_kwargs)
+                else:
+                    self.model.generate(**gen_kwargs)
+
         t0 = time.perf_counter()
-        thread = threading.Thread(target=self.model.generate, kwargs=gen_kwargs, daemon=True)
+        thread = threading.Thread(target=_worker, daemon=True)
         thread.start()
 
         accum = []

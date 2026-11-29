@@ -210,9 +210,17 @@
             <div class="field-group">
               <label class="field-label" for="ctx-tokens-slider">
                 <span>Max output tokens</span>
-                <strong id="ctx-tokens-val">512</strong>
+                <strong id="ctx-tokens-val">384</strong>
               </label>
-              <input type="range" id="ctx-tokens-slider" class="range-slider" min="64" max="2048" step="32" value="512" />
+              <input type="range" id="ctx-tokens-slider" class="range-slider" min="64" max="2048" step="32" value="384" />
+            </div>
+
+            <div class="field-group">
+              <label class="field-label" for="ctx-steer-slider">
+                <span>Refusal steering (SVD)</span>
+                <strong id="ctx-steer-val">1.25</strong>
+              </label>
+              <input type="range" id="ctx-steer-slider" class="range-slider" min="0" max="2.0" step="0.05" value="1.25" />
             </div>
 
             <button class="btn-primary" id="btn-save-context" style="width:100%;">Save configuration</button>

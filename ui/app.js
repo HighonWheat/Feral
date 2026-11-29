@@ -203,6 +203,12 @@ function renderChatHub(chatHub) {
     document.getElementById("ctx-tokens-slider").value = ctx.max_new_tokens;
     document.getElementById("ctx-tokens-val").textContent = ctx.max_new_tokens;
   }
+  if (typeof ctx.steering_scale === "number") {
+    const steerSlider = document.getElementById("ctx-steer-slider");
+    const steerVal = document.getElementById("ctx-steer-val");
+    if (steerSlider) steerSlider.value = ctx.steering_scale;
+    if (steerVal) steerVal.textContent = ctx.steering_scale.toFixed(2);
+  }
 
   const activeTok = comp.active_tokens || 0;
   const maxTok = comp.max_context_tokens || 4096;
@@ -767,6 +773,15 @@ const SLASH_COMMANDS = [
     keywords: "summarize memory context tokens compress",
   },
   {
+    name: "steer",
+    argHint: "[0.0 - 2.0]",
+    desc: "Tune 10-layer SVD refusal-subspace steering scale (default 1.25, 0 = off)",
+    category: "Reasoning",
+    icon: SLASH_ICONS.model,
+    instantIfNoArgs: false,
+    keywords: "refusal steering subspace abliteration scale",
+  },
+  {
     name: "model",
     argHint: "[grpo | sft | gguf | base]",
     desc: "Switch active local checkpoint or open Context & tuning drawer",
@@ -1104,6 +1119,30 @@ async function executeSlashCommand(rawText) {
     return true;
   }
 
+  // 10b. /steer [0.0 - 2.0]
+  if (cmdName === "steer") {
+    if (!argText) {
+      document.getElementById("context-sidebar").classList.remove("collapsed");
+      return true;
+    }
+    const val = Math.max(0.0, Math.min(2.0, parseFloat(argText)));
+    if (Number.isNaN(val)) {
+      appendChatStatusCard("/steer · Invalid value", "Usage: `/steer 1.25` (range `0.00` to `2.00`).");
+      return true;
+    }
+    await fetch("/api/context", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ steering_scale: val }),
+    });
+    await refreshSnapshot();
+    appendChatStatusCard(
+      "/steer · Subspace steering updated",
+      `10-layer norm-preserving SVD refusal-subspace scale set to \`${val.toFixed(2)}\`.`
+    );
+    return true;
+  }
+
   // 11. /model [alias]
   if (cmdName === "model" || cmdName === "context") {
     if (!argText) {
@@ -1258,6 +1297,12 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("ctx-tokens-slider").addEventListener("input", (e) => {
     document.getElementById("ctx-tokens-val").textContent = e.target.value;
   });
+  const steerSliderEl = document.getElementById("ctx-steer-slider");
+  if (steerSliderEl) {
+    steerSliderEl.addEventListener("input", (e) => {
+      document.getElementById("ctx-steer-val").textContent = parseFloat(e.target.value).toFixed(2);
+    });
+  }
   document.getElementById("btn-save-context").addEventListener("click", async () => {
     await fetch("/api/context", {
       method: "POST",
@@ -1267,6 +1312,7 @@ document.addEventListener("DOMContentLoaded", () => {
         system_prompt: document.getElementById("ctx-system-prompt").value,
         temperature: parseFloat(document.getElementById("ctx-temp-slider").value),
         max_new_tokens: parseInt(document.getElementById("ctx-tokens-slider").value, 10),
+        steering_scale: steerSliderEl ? parseFloat(steerSliderEl.value) : 1.25,
       }),
     });
     document.getElementById("context-sidebar").classList.add("collapsed");

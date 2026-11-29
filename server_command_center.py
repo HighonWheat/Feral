@@ -168,6 +168,7 @@ class ContextPanelUpdateRequest(BaseModel):
     temperature: Optional[float] = None
     top_p: Optional[float] = None
     max_new_tokens: Optional[int] = None
+    steering_scale: Optional[float] = None
 
 
 class ChatRequest(BaseModel):
@@ -724,6 +725,7 @@ def create_command_center_app(center: FeralCommandCenter) -> FastAPI:
                 temperature=req.temperature,
                 top_p=req.top_p,
                 max_new_tokens=req.max_new_tokens,
+                steering_scale=req.steering_scale,
             )
             payload = asdict(updated)
         else:
@@ -737,6 +739,8 @@ def create_command_center_app(center: FeralCommandCenter) -> FastAPI:
                 center._fallback_config.top_p = float(req.top_p)
             if req.max_new_tokens is not None:
                 center._fallback_config.max_new_tokens = int(req.max_new_tokens)
+            if req.steering_scale is not None:
+                center._fallback_config.steering_scale = max(0.0, min(float(req.steering_scale), 2.0))
             payload = asdict(center._fallback_config)
         center.broadcast_event({"type": "context_updated", "context_panel": payload})
         return {"status": "ok", "context_panel": payload}
