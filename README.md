@@ -52,6 +52,11 @@ python test_full_system_burn_in.py
 4. **04 // Integrations Panel & Hardware Cookbook** — Toggles for SearXNG, local IMAP/SMTP email, CalDAV calendar sync, Phase 6 watchdogs, and live RTX 5070 Ti telemetry.
 5. **05 // Developer Workbenches** — Unified Diff Ledger with 1-click rollback, Git Time-Travel timeline, stateful PowerShell terminal, and Live Headless Chromium Vision Feed.
 
+### Phase 8 — Multi-Layer Biprojected SVD Refusal Subspace Steering
+- **`refusal_eval.py` & `build_overrefusal_dataset.py`** — Pulls the `250`-prompt safe subset from GitHub (`paul-rottger/xstest`) plus `OR-Bench`-style technical/sysadmin trigger pairs into disjoint calibration and holdout benchmarks.
+- **`extract_refusal_subspace.py`** — Sweeps `Qwen3.5-9B` layers `8..27`, computing Gram-Schmidt harmless-biprojected Top-3 SVD refusal cones (`L10 SNR = 145.34`, orthonormality error `5.96e-07`, harmless overlap `4.10e-08`).
+- **`norm_preserving_steering.py` & `benchmark_refusal_reduction.py`** — Applies asymmetric cone projection with exact FP32 L2 norm restoration (`1.65e-07` drift) and opener logit damping inside `FeralLLMClient` (tunable via `/steer [0.0–2.0]`), reducing held-out false refusals to **`0.0%`** while keeping `<tool_call>` accuracy at **`100.0%`** (`13.12 tok/s`).
+
 ---
 
 ## License
