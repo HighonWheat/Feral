@@ -4,14 +4,17 @@
 
 ---
 
-## Quick Start — Launch the Odysseus Command Center UI
+## Quick Start — Launch Feral Studio
 
 ```powershell
-# 1. Start the live FastAPI + WebSocket Command Center on http://127.0.0.1:8765
-python server_command_center.py --serve --host 127.0.0.1 --port 8765
+# Launch Feral Studio (http://127.0.0.1:8765) from any terminal or folder:
+feral
 
-# 2. Or run the full-system autonomous burn-in verification on cuda:0
-python test_full_system_burn_in.py
+# Instant UI-only preview without loading 9B GPU weights:
+feral --no-llm
+
+# One-shot prompt directly in the terminal:
+feral "Explain how checkout_total works"
 ```
 
 ---

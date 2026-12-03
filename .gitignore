@@ -37,5 +37,9 @@ feral_grpo_sandbox/
 # Ignore Python & Windows artifacts
 __pycache__/
 *.py[cod]
+*.egg-info/
+build/
+dist/
+.feral_vision/
 .env
 .venv/

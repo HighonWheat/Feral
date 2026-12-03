@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "feral-studio"
+version = "1.1.0"
+description = "Feral local autonomous AI engineering studio (Qwen3.5-9B + GRPO DoRA)"
+readme = "README.md"
+requires-python = ">=3.10"
+
+[tool.setuptools]
+py-modules = ["feral_cli"]
+
+[project.scripts]
+feral = "feral_cli:main"
