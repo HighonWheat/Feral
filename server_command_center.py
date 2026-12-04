@@ -183,6 +183,11 @@ class SlashToolRequest(BaseModel):
     arguments: Dict[str, Any] = {}
 
 
+class SlashExecuteRequest(BaseModel):
+    command: str
+    collection_id: str = "feral-core-specs"
+
+
 class CreateAgentCardRequest(BaseModel):
     name: str
     goal: str
@@ -619,15 +624,19 @@ class FeralCommandCenter:
                 else:
                     verdict = None
 
+                captured_vision: Optional[Dict[str, Any]] = None
                 if verdict is not None and verdict.blocked:
                     obs = verdict.interrupt_message
                     step_record["watchdog_blocked"] = True
                     step_record["loop_type"] = verdict.loop_type
                 else:
+                    frames_before = len(self.host.browser.vision_frames)
                     try:
                         obs = self.host.dispatch_tool(tc_name, tc_args)
                     except Exception as exc:
                         obs = f"ERROR: {type(exc).__name__}: {exc}\n[exit_code=1]"
+                    if len(self.host.browser.vision_frames) > frames_before:
+                        captured_vision = asdict(self.host.browser.vision_frames[-1])
 
                     # 6. If Git Time-Travel is enabled and a test or patch ran, track green/strike state
                     if self.integrations.git_time_travel_enabled and tc_name in ("apply_diff_patch", "write_file", "run_powershell"):
@@ -656,6 +665,7 @@ class FeralCommandCenter:
                     "think": parsed_turn.think,
                     "tool_call": parsed_turn.tool_call,
                     "tool_observation": obs,
+                    "vision_frame": captured_vision,
                     "content": "",
                     "tokens_per_sec": parsed_turn.tokens_per_sec,
                     "vram_allocated_mib": parsed_turn.vram_allocated_mib,
@@ -671,6 +681,457 @@ class FeralCommandCenter:
                 "total_steps": len(steps_trace),
                 "snapshot": self.get_full_snapshot(),
             }
+
+    def _append_slash_exchange(
+        self,
+        user_text: str,
+        assistant_markdown: str,
+        *,
+        think: str = "",
+        tool_call: Optional[Dict[str, Any]] = None,
+        tool_observation: Optional[str] = None,
+        vision_frame: Optional[Dict[str, Any]] = None,
+        tokens_per_sec: float = 0.0,
+        vram_allocated_mib: float = 0.0,
+        sync_llm_history: bool = True,
+    ) -> Dict[str, Any]:
+        """Persists both the user's slash command and Feral's rich output in `chat_ui_log`."""
+        now = time.time()
+        user_entry = {
+            "id": len(self.chat_ui_log) + 1,
+            "role": "user",
+            "content": user_text,
+            "timestamp": now,
+        }
+        self.chat_ui_log.append(user_entry)
+        self.broadcast_event({"type": "chat_user", "entry": user_entry})
+
+        assistant_entry = {
+            "id": len(self.chat_ui_log) + 1,
+            "role": "assistant",
+            "think": think,
+            "tool_call": tool_call,
+            "tool_observation": tool_observation,
+            "vision_frame": vision_frame,
+            "content": assistant_markdown,
+            "tokens_per_sec": tokens_per_sec,
+            "vram_allocated_mib": vram_allocated_mib,
+            "timestamp": time.time(),
+        }
+        self.chat_ui_log.append(assistant_entry)
+        self.broadcast_event({"type": "chat_assistant", "entry": assistant_entry})
+
+        if sync_llm_history:
+            self.chat_messages.append({"role": "user", "content": user_text})
+            self.chat_messages.append({"role": "assistant", "content": assistant_markdown})
+        return assistant_entry
+
+    @staticmethod
+    def _strip_exit_footer(text: str) -> str:
+        lines = (text or "").rstrip().splitlines()
+        if lines and lines[-1].strip().startswith("[exit_code="):
+            lines = lines[:-1]
+        return "\n".join(lines).strip()
+
+    def execute_slash_command(
+        self,
+        raw_command: str,
+        collection_id: str = "feral-core-specs",
+    ) -> Dict[str, Any]:
+        """
+        Unified backend execution engine for all 13 `/` slash commands:
+        `/research`, `/think`, `/fast`, `/fix`, `/map`, `/run`, `/kb`, `/agent`,
+        `/compact`, `/steer`, `/model`, `/rollback`, `/clear`.
+        """
+        import re as _re
+
+        m = _re.match(r"^/([a-zA-Z0-9_-]+)(?:\s+([\s\S]*))?$", raw_command.strip())
+        if not m:
+            raise ValueError(f"Invalid slash command syntax: {raw_command!r}")
+
+        cmd = m.group(1).lower()
+        arg = (m.group(2) or "").strip()
+
+        # 1. /clear
+        if cmd == "clear":
+            self.chat_messages = [
+                {
+                    "role": "system",
+                    "content": self.host.llm.config_state.system_prompt if self.host.llm else SYSTEM_FERAL,
+                }
+            ]
+            self.chat_ui_log.clear()
+            self.watchdog.history.clear()
+            self.watchdog.current_temperature = self.watchdog.base_temperature
+            return {"status": "ok", "command": cmd, "thinking_mode": None, "snapshot": self.get_full_snapshot()}
+
+        # 2. /compact
+        if cmd == "compact":
+            before_tok = self.compactor.count_messages_tokens(self.chat_messages)
+            old_ratio = self.compactor.trigger_ratio
+            try:
+                self.compactor.trigger_ratio = 0.01
+                self.chat_messages, meta = self.compactor.maybe_compact(self.chat_messages)
+            finally:
+                self.compactor.trigger_ratio = old_ratio
+            after_tok = self.compactor.count_messages_tokens(self.chat_messages)
+            self.compactor.save_agent_state_md()
+            entry = self._append_slash_exchange(
+                "/compact",
+                f"**Context window compacted** (`{before_tok}` → `{after_tok}` tokens). Working memory pinned to `AGENT_STATE.md`.",
+                sync_llm_history=False,
+            )
+            return {"status": "ok", "command": cmd, "entry": entry, "meta": meta, "snapshot": self.get_full_snapshot()}
+
+        # 3. /think [prompt]
+        if cmd == "think":
+            if self.host.llm is not None:
+                self.host.llm.update_context_panel(max_new_tokens=max(self.host.llm.config_state.max_new_tokens, 1024))
+            else:
+                self._fallback_config.max_new_tokens = max(self._fallback_config.max_new_tokens, 1024)
+
+            if not arg:
+                entry = self._append_slash_exchange(
+                    "/think",
+                    "**Deep Think mode enabled** (`1,024` max output tokens). Feral will perform extended step-by-step `<think>` analysis before acting.",
+                    sync_llm_history=False,
+                )
+                return {"status": "ok", "command": cmd, "thinking_mode": "deep", "entry": entry, "snapshot": self.get_full_snapshot()}
+
+            if self.host.llm is None:
+                entry = self._append_slash_exchange(
+                    f"/think {arg}",
+                    "Deep Think mode set (`1,024` tokens). Start Feral without `--no-llm` to run live GPU reasoning on this prompt.",
+                    sync_llm_history=False,
+                )
+                return {"status": "ok", "command": cmd, "thinking_mode": "deep", "entry": entry, "snapshot": self.get_full_snapshot()}
+
+            res = self.execute_chat_mission(user_message=arg, max_steps=5, thinking_mode="deep")
+            if self.chat_ui_log:
+                for item in reversed(self.chat_ui_log):
+                    if item["role"] == "user" and item["content"] == arg:
+                        item["content"] = f"/think {arg}"
+                        break
+            res["thinking_mode"] = "deep"
+            res["command"] = cmd
+            res["snapshot"] = self.get_full_snapshot()
+            return res
+
+        # 4. /fast [prompt]
+        if cmd == "fast":
+            if self.host.llm is not None:
+                self.host.llm.update_context_panel(temperature=0.0, max_new_tokens=256)
+            else:
+                self._fallback_config.temperature = 0.0
+                self._fallback_config.max_new_tokens = 256
+
+            if not arg:
+                entry = self._append_slash_exchange(
+                    "/fast",
+                    "**Fast Mode enabled** (`temperature: 0.00`, `256` max output tokens) for low-latency concise replies.",
+                    sync_llm_history=False,
+                )
+                return {"status": "ok", "command": cmd, "thinking_mode": "fast", "entry": entry, "snapshot": self.get_full_snapshot()}
+
+            if self.host.llm is None:
+                entry = self._append_slash_exchange(
+                    f"/fast {arg}",
+                    "Fast Mode set (`256` tokens). Start Feral without `--no-llm` to run live GPU generation.",
+                    sync_llm_history=False,
+                )
+                return {"status": "ok", "command": cmd, "thinking_mode": "fast", "entry": entry, "snapshot": self.get_full_snapshot()}
+
+            res = self.execute_chat_mission(user_message=arg, max_steps=4, thinking_mode="fast")
+            res["thinking_mode"] = "fast"
+            res["command"] = cmd
+            res["snapshot"] = self.get_full_snapshot()
+            return res
+
+        # 5. /fix [target]
+        if cmd == "fix":
+            target_desc = arg or "the failing tests in `tests/`"
+            if self.host.llm is None:
+                out = self.host.dispatch_tool("run_powershell", {"command": "python -m unittest discover -s tests"})
+                clean_out = self._strip_exit_footer(out)
+                entry = self._append_slash_exchange(
+                    f"/fix {arg or 'workspace tests'}",
+                    f"Ran test diagnostic (`--no-llm` preview mode; launch `feral` with GPU enabled for autonomous patching):\n```text\n{clean_out}\n```",
+                    tool_call={"name": "run_powershell", "arguments": {"command": "python -m unittest discover -s tests"}},
+                    tool_observation=out,
+                )
+                return {"status": "ok", "command": cmd, "entry": entry, "snapshot": self.get_full_snapshot()}
+
+            mission = (
+                f"Run `python -m unittest discover -s tests` with `run_powershell`, inspect {target_desc} "
+                f"with `read_file_lines`, fix the bug using `apply_diff_patch`, and re-run the tests to verify `exit_code=0`."
+            )
+            res = self.execute_chat_mission(user_message=mission, max_steps=6, thinking_mode="deep")
+            res["command"] = cmd
+            res["snapshot"] = self.get_full_snapshot()
+            return res
+
+        # 6. /map [directory]
+        if cmd == "map":
+            directory = arg or "."
+            tc_args = {"directory": directory}
+            raw_out = self.host.dispatch_tool("ast_repo_map", tc_args)
+            clean_out = self._strip_exit_footer(raw_out)
+            md = f"### Repository AST Symbol Map (`{directory}`)\n```python\n{clean_out}\n```"
+            entry = self._append_slash_exchange(
+                f"/map {directory}",
+                md,
+                tool_call={"name": "ast_repo_map", "arguments": tc_args},
+                tool_observation=raw_out,
+            )
+            return {"status": "ok", "command": cmd, "entry": entry, "snapshot": self.get_full_snapshot()}
+
+        # 7. /run <powershell_command>
+        if cmd == "run":
+            if not arg:
+                entry = self._append_slash_exchange(
+                    "/run",
+                    "Provide a PowerShell command to execute, for example: `/run Get-ChildItem src` or `/run python -m unittest discover -s tests`.",
+                    sync_llm_history=False,
+                )
+                return {"status": "ok", "command": cmd, "entry": entry, "snapshot": self.get_full_snapshot()}
+            tc_args = {"command": arg}
+            raw_out = self.host.dispatch_tool("run_powershell", tc_args)
+            clean_out = self._strip_exit_footer(raw_out)
+            exit_ok = raw_out.rstrip().endswith("[exit_code=0]")
+            status_tag = "exit 0" if exit_ok else "non-zero exit"
+            md = f"**PowerShell (`{status_tag}`)**\n```powershell\nPS> {arg}\n{clean_out}\n```"
+            entry = self._append_slash_exchange(
+                f"/run {arg}",
+                md,
+                tool_call={"name": "run_powershell", "arguments": tc_args},
+                tool_observation=raw_out,
+            )
+            return {"status": "ok", "command": cmd, "entry": entry, "snapshot": self.get_full_snapshot()}
+
+        # 8. /research <query or url> — Live Web Search + Browser Page Crawl + Chrome Screenshot + LLM Synthesis
+        if cmd == "research":
+            if not arg:
+                entry = self._append_slash_exchange(
+                    "/research",
+                    "Provide a topic or URL to research, for example: `/research FastAPI WebSockets` or `/research https://fastapi.tiangolo.com`.",
+                    sync_llm_history=False,
+                )
+                return {"status": "ok", "command": cmd, "entry": entry, "snapshot": self.get_full_snapshot()}
+
+            is_url = arg.startswith(("http://", "https://"))
+            tc_args = {"query": arg, "url": arg if is_url else ""}
+            frames_before = len(self.host.browser.vision_frames)
+            raw_web = self.host.dispatch_tool("web_research", tc_args)
+            clean_web = self._strip_exit_footer(raw_web)
+
+            vision_dict: Optional[Dict[str, Any]] = None
+            if len(self.host.browser.vision_frames) > frames_before:
+                vision_dict = asdict(self.host.browser.vision_frames[-1])
+
+            think_txt = ""
+            tok_s = 0.0
+            vram_mib = 0.0
+
+            if self.host.llm is not None and not clean_web.startswith("ERROR:"):
+                with self._inference_lock:
+                    synth_msgs = list(self.chat_messages) + [
+                        {
+                            "role": "user",
+                            "content": (
+                                f"Research query: {arg}\n\n"
+                                f"Live browser & search findings:\n{clean_web[:4500]}\n\n"
+                                "Write a comprehensive, well-structured Markdown research summary answering the query "
+                                "directly and citing the source links `[Title](URL)` from the findings above. Do NOT emit a `<tool_call>`."
+                            ),
+                        }
+                    ]
+                    gen = self.host.llm.stream_turn(synth_msgs, max_new_tokens=512)
+                    parsed_turn = None
+                    try:
+                        while True:
+                            ev = next(gen)
+                            if ev.get("type") == "token":
+                                self.broadcast_event(
+                                    {
+                                        "type": "chat_stream_token",
+                                        "step": 1,
+                                        "section": ev.get("section", "answer"),
+                                        "text": ev.get("text", ""),
+                                    }
+                                )
+                            elif ev.get("type") == "complete":
+                                parsed_turn = ev["parsed"]
+                    except StopIteration as stop:
+                        if parsed_turn is None and stop.value is not None:
+                            parsed_turn = stop.value
+
+                    if parsed_turn is not None and (parsed_turn.final_answer or parsed_turn.raw_text):
+                        think_txt = parsed_turn.think
+                        tok_s = parsed_turn.tokens_per_sec
+                        vram_mib = parsed_turn.vram_allocated_mib
+                        synthesized = (parsed_turn.final_answer or parsed_turn.raw_text).strip()
+                        # Append top source links block if not already present
+                        final_md = synthesized
+                    else:
+                        final_md = clean_web
+            else:
+                final_md = clean_web
+
+            entry = self._append_slash_exchange(
+                f"/research {arg}",
+                final_md,
+                think=think_txt,
+                tool_call={"name": "web_research", "arguments": tc_args},
+                tool_observation=raw_web,
+                vision_frame=vision_dict,
+                tokens_per_sec=tok_s,
+                vram_allocated_mib=vram_mib,
+            )
+            return {"status": "ok", "command": cmd, "entry": entry, "vision_frame": vision_dict, "snapshot": self.get_full_snapshot()}
+
+        # 9. /kb <question> — Semantic Vector Retrieval + Grounded Synthesis
+        if cmd == "kb":
+            if not arg:
+                return {"status": "ok", "command": cmd, "navigate_tab": "view-kb", "snapshot": self.get_full_snapshot()}
+
+            hits = self.kb.query_collection(collection_id=collection_id, query=arg, top_k=3)
+            chunks_md = "\n\n".join(
+                f"**[{i + 1}] `{h['doc_name']}`** (chunk #{h['chunk_index']}, cosine `{h['similarity']:.4f}`)\n> {h['content']}"
+                for i, h in enumerate(hits)
+            ) or "No matching vector chunks found."
+
+            think_txt = ""
+            tok_s = 0.0
+            vram_mib = 0.0
+            if self.host.llm is not None and hits:
+                with self._inference_lock:
+                    rag_msgs = [
+                        {"role": "system", "content": self.host.llm.config_state.system_prompt},
+                        {
+                            "role": "user",
+                            "content": (
+                                f"Question: {arg}\n\nRetrieved Knowledge Base Chunks:\n{chunks_md}\n\n"
+                                "Answer the question concisely in Markdown grounded in the retrieved chunks above. Do NOT emit `<tool_call>`."
+                            ),
+                        },
+                    ]
+                    turn = self.host.llm.generate_turn(rag_msgs, max_new_tokens=320)
+                    think_txt = turn.think
+                    tok_s = turn.tokens_per_sec
+                    vram_mib = turn.vram_allocated_mib
+                    ans = (turn.final_answer or turn.raw_text).strip()
+                    final_md = f"{ans}\n\n---\n### Matched Vector Chunks (`{collection_id}`)\n{chunks_md}"
+            else:
+                final_md = f"### Matched Vector Chunks (`{collection_id}`)\n{chunks_md}"
+
+            entry = self._append_slash_exchange(
+                f"/kb {arg}",
+                final_md,
+                think=think_txt,
+                tokens_per_sec=tok_s,
+                vram_allocated_mib=vram_mib,
+            )
+            return {"status": "ok", "command": cmd, "entry": entry, "results": hits, "snapshot": self.get_full_snapshot()}
+
+        # 10. /agent <goal> — Create AND Deploy Autonomous Sub-Agent Worker
+        if cmd == "agent":
+            if not arg:
+                return {"status": "ok", "command": cmd, "navigate_tab": "view-agents", "snapshot": self.get_full_snapshot()}
+
+            card = self.host.subagents.create_agent_card(name="Slash Worker", goal=arg)
+            if self.host.llm is not None:
+                with self._inference_lock:
+                    report = self.host.subagents.spawn_subagent(
+                        task_prompt=arg,
+                        agent_name=card.name,
+                        existing_agent_id=card.agent_id,
+                    )
+                updated_card = self.host.subagents.agent_cards[card.agent_id]
+                clean_rep = self._strip_exit_footer(report)
+                md = (
+                    f"### Autonomous Sub-Agent `{updated_card.agent_id}` ({updated_card.status})\n"
+                    f"- **Goal:** {arg}\n"
+                    f"- **Steps:** `{updated_card.steps_completed}/{updated_card.max_steps}` · "
+                    f"**Context compression:** `{updated_card.child_context_tokens} → {updated_card.parent_summary_tokens}` tokens\n\n"
+                    f"{clean_rep}"
+                )
+            else:
+                md = (
+                    f"Created card **`{card.agent_id}`** (*{card.name}*) on the **Agents** board with goal:\n> {arg}\n\n"
+                    "*(Launch Feral with GPU weights loaded to execute sub-agent ReAct steps automatically.)*"
+                )
+
+            entry = self._append_slash_exchange(f"/agent {arg}", md)
+            return {"status": "ok", "command": cmd, "card": asdict(self.host.subagents.agent_cards[card.agent_id]), "entry": entry, "snapshot": self.get_full_snapshot()}
+
+        # 11. /steer [0.0 - 2.0]
+        if cmd == "steer":
+            if not arg:
+                return {"status": "ok", "command": cmd, "open_context_panel": True, "snapshot": self.get_full_snapshot()}
+            try:
+                val = max(0.0, min(2.0, float(arg)))
+            except ValueError:
+                entry = self._append_slash_exchange(
+                    f"/steer {arg}",
+                    "Invalid scale. Provide a number between `0.00` and `2.00` (e.g. `/steer 1.25`).",
+                    sync_llm_history=False,
+                )
+                return {"status": "ok", "command": cmd, "entry": entry, "snapshot": self.get_full_snapshot()}
+
+            if self.host.llm is not None:
+                self.host.llm.update_context_panel(steering_scale=val)
+            else:
+                self._fallback_config.steering_scale = val
+            entry = self._append_slash_exchange(
+                f"/steer {val:.2f}",
+                f"**Refusal-subspace SVD steering** set to **`{val:.2f}`** across layers `[8..14, 16..18]`.",
+                sync_llm_history=False,
+            )
+            return {"status": "ok", "command": cmd, "steering_scale": val, "entry": entry, "snapshot": self.get_full_snapshot()}
+
+        # 12. /model [grpo | sft | gguf | base] (or /context)
+        if cmd in ("model", "context"):
+            if not arg:
+                return {"status": "ok", "command": cmd, "open_context_panel": True, "snapshot": self.get_full_snapshot()}
+            alias_map = {
+                "grpo": "Feral-Qwen3.5-9B-GRPO-DoRA",
+                "sft": "Feral-Qwen3.5-9B-SFT-DoRA",
+                "gguf": "Feral-Qwen3.5-9B-GGUF-Q4_K_M",
+                "base": "Qwen3.5-9B-Base-ZeroShot",
+            }
+            chosen = alias_map.get(arg.lower(), arg)
+            if self.host.llm is not None:
+                self.host.llm.update_context_panel(model_id=chosen)
+            else:
+                self._fallback_config.model_id = chosen
+            entry = self._append_slash_exchange(
+                f"/{cmd} {arg}",
+                f"**Active local checkpoint** switched to `{chosen}`.",
+                sync_llm_history=False,
+            )
+            return {"status": "ok", "command": cmd, "model_id": chosen, "entry": entry, "snapshot": self.get_full_snapshot()}
+
+        # 13. /rollback [checkpoint_id_or_sha]
+        if cmd == "rollback":
+            cps = self.time_travel.checkpoints
+            target = arg if arg else (cps[-1].checkpoint_id if cps else 1)
+            try:
+                ev = self.time_travel.rollback_to_checkpoint(target, reason="slash_command_rollback")
+                md = (
+                    f"**Workspace restored** via Git Time-Travel to checkpoint **`#{ev['to_checkpoint_id']}`** "
+                    f"(`{ev['to_short_sha']}` — *{ev['to_label']}*)."
+                )
+            except Exception as exc:
+                md = f"Rollback could not find checkpoint `{target}` (`{exc}`)."
+            entry = self._append_slash_exchange(f"/rollback {arg}".strip(), md, sync_llm_history=False)
+            return {"status": "ok", "command": cmd, "entry": entry, "snapshot": self.get_full_snapshot()}
+
+        entry = self._append_slash_exchange(
+            raw_command,
+            f"Unknown command `/{cmd}`. Available commands: `/research`, `/think`, `/fast`, `/fix`, `/map`, `/run`, `/kb`, `/agent`, `/compact`, `/steer`, `/model`, `/rollback`, `/clear`.",
+            sync_llm_history=False,
+        )
+        return {"status": "unknown_command", "command": cmd, "entry": entry, "snapshot": self.get_full_snapshot()}
 
     def close(self) -> None:
         self.host.close()
@@ -783,19 +1244,43 @@ def create_command_center_app(center: FeralCommandCenter) -> FastAPI:
             "snapshot": center.get_full_snapshot(),
         }
 
+    @app.post("/api/slash/execute")
+    async def api_slash_execute(req: SlashExecuteRequest) -> Dict[str, Any]:
+        loop = asyncio.get_running_loop()
+        try:
+            result = await loop.run_in_executor(
+                None,
+                lambda: center.execute_slash_command(
+                    raw_command=req.command,
+                    collection_id=req.collection_id,
+                ),
+            )
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        return result
+
     @app.post("/api/slash/tool")
     async def api_slash_tool(req: SlashToolRequest) -> Dict[str, Any]:
+        frames_before = len(center.host.browser.vision_frames)
         try:
             out = center.host.dispatch_tool(req.name, req.arguments)
         except Exception as e:
             raise HTTPException(status_code=400, detail=str(e))
+        clean_out = center._strip_exit_footer(out)
+        vision_dict = (
+            asdict(center.host.browser.vision_frames[-1])
+            if len(center.host.browser.vision_frames) > frames_before
+            else None
+        )
+        formatted_content = clean_out if req.name == "web_research" else f"```text\n{clean_out}\n```"
         entry = {
             "id": len(center.chat_ui_log) + 1,
             "role": "assistant",
             "think": "",
             "tool_call": {"name": req.name, "arguments": req.arguments},
             "tool_observation": out,
-            "content": f"Executed `/{req.name}` directly via MCP.",
+            "vision_frame": vision_dict,
+            "content": formatted_content,
             "tokens_per_sec": 0.0,
             "vram_allocated_mib": 0.0,
             "timestamp": time.time(),
