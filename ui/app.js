@@ -100,15 +100,34 @@ function renderMarkdownWithCodeBlocks(rawText) {
           </div>
         `;
       } else {
-        const inlineFormatted = escapeHtml(p.content)
-          .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
-          .replace(
-            /`([^`]+)`/g,
-            '<code style="background:rgba(255,255,255,0.06);padding:1.5px 6px;border-radius:5px;color:#f3f4f6;font-family:var(--font-mono);font-size:12.5px;">$1</code>'
-          )
-          .replace(/\n\n+/g, "</p><p>")
-          .replace(/\n/g, "<br/>");
-        return `<p>${inlineFormatted}</p>`;
+        const blocks = escapeHtml(p.content)
+          .split(/\n{2,}/)
+          .map((blk) => {
+            const trimmed = blk.trim();
+            if (!trimmed) return "";
+            const fmt = trimmed
+              .replace(
+                /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
+                '<a href="$2" target="_blank" rel="noopener noreferrer">$1 &#8599;</a>'
+              )
+              .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+              .replace(
+                /`([^`]+)`/g,
+                '<code style="background:rgba(255,255,255,0.06);padding:1.5px 6px;border-radius:5px;color:#f3f4f6;font-family:var(--font-mono);font-size:12.5px;">$1</code>'
+              );
+            if (/^#{1,3}\s+/.test(fmt)) {
+              return `<h3>${fmt.replace(/^#{1,3}\s+/, "")}</h3>`;
+            }
+            if (/^&gt;\s?/.test(fmt)) {
+              return `<blockquote>${fmt.replace(/^&gt;\s?/gm, "").replace(/\n/g, "<br/>")}</blockquote>`;
+            }
+            if (trimmed === "---") {
+              return `<hr style="border:none;border-top:1px solid var(--border-subtle);margin:12px 0;"/>`;
+            }
+            return `<p>${fmt.replace(/\n/g, "<br/>")}</p>`;
+          })
+          .join("");
+        return blocks;
       }
     })
     .join("");
@@ -265,6 +284,24 @@ function renderChatMessageCard(entry) {
     `
     : "";
 
+  const vf = entry.vision_frame;
+  const visionBlock =
+    vf && vf.base64_png
+      ? `
+      <div class="inline-vision-card">
+        <div class="inline-vision-bar">
+          <span>Browser view &middot; <strong>${escapeHtml(vf.title || "Live page")}</strong></span>
+          ${
+            vf.url && vf.url.startsWith("http")
+              ? `<a href="${escapeHtml(vf.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(vf.url)} &#8599;</a>`
+              : ""
+          }
+        </div>
+        <img class="inline-vision-img" src="data:image/png;base64,${vf.base64_png}" alt="${escapeHtml(vf.title || "Browser capture")}" />
+      </div>
+    `
+      : "";
+
   const ansBlock = entry.content
     ? `<div class="md-content">${renderMarkdownWithCodeBlocks(entry.content)}</div>`
     : "";
@@ -279,6 +316,7 @@ function renderChatMessageCard(entry) {
       </div>
       ${thinkBlock}
       ${toolBlock}
+      ${visionBlock}
       ${ansBlock}
     </div>
   `;
@@ -955,243 +993,89 @@ async function executeSlashCommand(rawText) {
   const cmdName = m[1].toLowerCase();
   const argText = (m[2] || "").trim();
 
-  // 1. /clear
-  if (cmdName === "clear") {
-    setThinkingMode(null);
-    await fetch("/api/chat/clear", { method: "POST" });
-    await refreshSnapshot();
+  // Instant pure UI navigation when invoked with no argument
+  if (cmdName === "kb" && !argText) {
+    document.querySelector('.nav-tab[data-target="view-kb"]')?.click();
+    return true;
+  }
+  if (cmdName === "agent" && !argText) {
+    document.querySelector('.nav-tab[data-target="view-agents"]')?.click();
+    return true;
+  }
+  if ((cmdName === "model" || cmdName === "context" || cmdName === "steer") && !argText) {
+    document.getElementById("context-sidebar").classList.remove("collapsed");
     return true;
   }
 
-  // 2. /compact
-  if (cmdName === "compact") {
-    const res = await fetch("/api/chat/compact", { method: "POST" });
-    const data = await res.json();
-    if (data.snapshot) applySnapshot(data.snapshot);
-    appendChatStatusCard(
-      "/compact · Context compacted",
-      `Pinned working memory saved to \`AGENT_STATE.md\` (\`${data.tokens_before}\` → \`${data.tokens_after}\` tokens).`
+  const statusLabels = {
+    research: "Searching the web & capturing browser view…",
+    agent: "Deploying autonomous sub-agent…",
+    fix: "Running autonomous inspect, patch & unittest loop…",
+    run: "Executing in persistent PowerShell…",
+    map: "Mapping Python AST symbols…",
+    kb: "Querying 384-dim vector knowledge base…",
+    think: "Enabling Deep Think…",
+    fast: "Switching to Fast Mode…",
+    compact: "Compacting context window…",
+    rollback: "Restoring Git checkpoint…",
+  };
+
+  const streamEl = document.getElementById("chat-stream");
+  const emptyHero = document.getElementById("chat-empty-hero");
+  if (emptyHero && cmdName !== "clear") emptyHero.remove();
+
+  let pendingEl = null;
+  if (cmdName !== "clear") {
+    streamEl.insertAdjacentHTML(
+      "beforeend",
+      renderChatMessageCard({ id: "NOW", role: "user", content: rawText })
     );
-    return true;
+    pendingEl = document.createElement("div");
+    pendingEl.className = "msg-card assistant";
+    pendingEl.innerHTML = `
+      <div class="assistant-meta">
+        <strong style="color:var(--accent);font-weight:600;">Feral</strong>
+        <span>&middot; ${escapeHtml(statusLabels[cmdName] || `Running /${cmdName}…`)}</span>
+      </div>
+    `;
+    streamEl.appendChild(pendingEl);
+    streamEl.scrollTop = streamEl.scrollHeight;
   }
 
-  // 3. /think [prompt]
-  if (cmdName === "think") {
-    setThinkingMode("deep");
-    await fetch("/api/context", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ max_new_tokens: 1024 }),
-    });
-    if (!argText) {
-      await refreshSnapshot();
-      appendChatStatusCard(
-        "/think · Deep Think enabled",
-        "Extended `<think>...</think>` chain-of-thought reasoning is now **active** (`1,024` max output tokens)."
-      );
-      return true;
-    }
-    await dispatchLLMChat(argText, { maxSteps: 5, thinkingMode: "deep", displayUserText: `/think ${argText}` });
-    return true;
-  }
-
-  // 4. /fast [prompt]
-  if (cmdName === "fast") {
-    setThinkingMode("fast");
-    await fetch("/api/context", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ temperature: 0.0, max_new_tokens: 256 }),
-    });
-    if (!argText) {
-      await refreshSnapshot();
-      appendChatStatusCard(
-        "/fast · Fast Mode enabled",
-        "Switched to concise, low-latency decoding (`temperature: 0.00`, `256` max output tokens)."
-      );
-      return true;
-    }
-    await dispatchLLMChat(argText, { maxSteps: 4, thinkingMode: "fast", displayUserText: `/fast ${argText}` });
-    return true;
-  }
-
-  // 5. /fix [target]
-  if (cmdName === "fix") {
-    const targetDesc = argText || "the failing tests in `tests/`";
-    const fullPrompt = `Run \`python -m unittest discover -s tests\` with \`run_powershell\`, inspect ${targetDesc}, apply a surgical fix with \`apply_diff_patch\`, and re-run the tests to verify \`exit_code=0\`.`;
-    await dispatchLLMChat(fullPrompt, {
-      maxSteps: 6,
-      thinkingMode: "deep",
-      displayUserText: `/fix ${argText || "workspace tests"}`,
-    });
-    return true;
-  }
-
-  // 6. /map [directory]
-  if (cmdName === "map") {
-    const dir = argText || ".";
-    const res = await fetch("/api/slash/tool", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name: "ast_repo_map", arguments: { directory: dir } }),
-    });
-    const data = await res.json();
-    if (data.snapshot) applySnapshot(data.snapshot);
-    else appendChatStatusCard(`/map ${dir}`, "```text\n" + (data.output || "") + "\n```");
-    return true;
-  }
-
-  // 7. /run <command>
-  if (cmdName === "run") {
-    if (!argText) {
-      appendChatStatusCard("/run · Missing command", "Usage: `/run python -m unittest discover -s tests`");
-      return true;
-    }
-    const res = await fetch("/api/slash/tool", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name: "run_powershell", arguments: { command: argText } }),
-    });
-    const data = await res.json();
-    if (data.snapshot) applySnapshot(data.snapshot);
-    return true;
-  }
-
-  // 8. /research <query or url>
-  if (cmdName === "research") {
-    if (!argText) {
-      appendChatStatusCard("/research · Missing query", "Usage: `/research python unittest discover` or `/research https://example.com`");
-      return true;
-    }
-    const isUrl = /^https?:\/\//i.test(argText);
-    const res = await fetch("/api/slash/tool", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        name: "web_research",
-        arguments: { query: argText, url: isUrl ? argText : "" },
-      }),
-    });
-    const data = await res.json();
-    if (data.snapshot) applySnapshot(data.snapshot);
-    return true;
-  }
-
-  // 9. /kb <question>
-  if (cmdName === "kb") {
-    if (!argText) {
-      document.querySelector('.nav-tab[data-target="view-kb"]')?.click();
-      return true;
-    }
+  const btn = document.getElementById("btn-send-chat");
+  btn.disabled = true;
+  try {
     const collection_id = document.getElementById("kb-target-collection")?.value || "feral-core-specs";
-    const res = await fetch("/api/kb/query", {
+    const res = await fetch("/api/slash/execute", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ collection_id, query: argText, top_k: 3 }),
+      body: JSON.stringify({ command: rawText, collection_id }),
     });
     const data = await res.json();
-    const hits = data.results || [];
-    const formatted = hits.length
-      ? hits.map((h, i) => `**${i + 1}. \`${h.doc_name}\`** (similarity \`${h.similarity.toFixed(4)}\`)\n${h.content}`).join("\n\n")
-      : "No matching vector chunks found.";
-    appendChatStatusCard(`/kb · ${argText}`, formatted);
-    return true;
-  }
+    state.streamingCardEl = null;
+    if (pendingEl) pendingEl.remove();
 
-  // 10. /agent <goal>
-  if (cmdName === "agent") {
-    if (!argText) {
-      document.querySelector('.nav-tab[data-target="view-agents"]')?.click();
-      return true;
+    if ("thinking_mode" in data) {
+      setThinkingMode(data.thinking_mode);
     }
-    const createRes = await fetch("/api/agents/create", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name: "Slash Worker", goal: argText }),
-    });
-    const created = await createRes.json();
-    const card = created.card;
-    await refreshSnapshot();
-    appendChatStatusCard(
-      `/agent · Created ${card.agent_id}`,
-      `Added autonomous card **${card.name}** (\`${card.agent_id}\`) on the **Agents** board with goal:\n\n${argText}`
-    );
-    return true;
-  }
-
-  // 10b. /steer [0.0 - 2.0]
-  if (cmdName === "steer") {
-    if (!argText) {
+    if (data.navigate_tab) {
+      document.querySelector(`.nav-tab[data-target="${data.navigate_tab}"]`)?.click();
+    }
+    if (data.open_context_panel) {
       document.getElementById("context-sidebar").classList.remove("collapsed");
-      return true;
     }
-    const val = Math.max(0.0, Math.min(2.0, parseFloat(argText)));
-    if (Number.isNaN(val)) {
-      appendChatStatusCard("/steer · Invalid value", "Usage: `/steer 1.25` (range `0.00` to `2.00`).");
-      return true;
+    if (data.steps && data.steps.length > 0) {
+      const lastStep = data.steps[data.steps.length - 1];
+      document.getElementById("last-speed-badge").textContent = `${lastStep.tokens_per_sec} tok/s`;
+    } else if (data.entry && data.entry.tokens_per_sec > 0) {
+      document.getElementById("last-speed-badge").textContent = `${data.entry.tokens_per_sec} tok/s`;
     }
-    await fetch("/api/context", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ steering_scale: val }),
-    });
-    await refreshSnapshot();
-    appendChatStatusCard(
-      "/steer · Subspace steering updated",
-      `10-layer norm-preserving SVD refusal-subspace scale set to \`${val.toFixed(2)}\`.`
-    );
-    return true;
+    if (data.snapshot) {
+      applySnapshot(data.snapshot);
+    }
+  } finally {
+    btn.disabled = false;
   }
-
-  // 11. /model [alias]
-  if (cmdName === "model" || cmdName === "context") {
-    if (!argText) {
-      document.getElementById("context-sidebar").classList.remove("collapsed");
-      return true;
-    }
-    const aliasMap = {
-      grpo: "Feral-Qwen3.5-9B-GRPO-DoRA",
-      sft: "Qwen3.5-9B-Feral-SFT-DoRA",
-      gguf: "feral-qwen3.5-9b-grpo-q4_k_m.gguf",
-      base: "Qwen3.5-9B-Base-ZeroShot",
-    };
-    const chosen = aliasMap[argText.toLowerCase()] || argText;
-    await fetch("/api/context", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ model_id: chosen }),
-    });
-    await refreshSnapshot();
-    appendChatStatusCard("/model · Checkpoint updated", `Active model set to \`${chosen}\`.`);
-    return true;
-  }
-
-  // 12. /rollback [id]
-  if (cmdName === "rollback") {
-    const cps = state.snapshot?.workbenches?.git_time_travel?.checkpoints || [];
-    const target = argText || (cps.length ? cps[cps.length - 1].checkpoint_id : 1);
-    const res = await fetch("/api/workbenches/rollback-git", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ checkpoint_id_or_sha: target }),
-    });
-    if (res.ok) {
-      const data = await res.json();
-      await refreshSnapshot();
-      appendChatStatusCard(
-        "/rollback · Workspace restored",
-        `Reverted working tree to checkpoint \`#${data.event.to_checkpoint_id}\` (\`${data.event.to_short_sha}\` — ${data.event.to_label}).`
-      );
-    } else {
-      appendChatStatusCard("/rollback · Failed", `Checkpoint \`${target}\` was not found.`);
-    }
-    return true;
-  }
-
-  appendChatStatusCard(
-    `Unknown command /${cmdName}`,
-    "Type `/` to browse available commands (`/think`, `/fast`, `/fix`, `/map`, `/run`, `/research`, `/kb`, `/agent`, `/compact`, `/model`, `/rollback`, `/clear`)."
-  );
   return true;
 }
 
