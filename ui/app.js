@@ -118,6 +118,17 @@ function renderMarkdownWithCodeBlocks(rawText) {
             if (/^#{1,3}\s+/.test(fmt)) {
               return `<h3>${fmt.replace(/^#{1,3}\s+/, "")}</h3>`;
             }
+            const tblLines = fmt.split("\n").map((l) => l.trim());
+            if (tblLines.length >= 2 && tblLines[0].startsWith("|") && /^\|[\s:-]+\|/.test(tblLines[1])) {
+              const splitRow = (r) => r.replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
+              const headers = splitRow(tblLines[0]).map((h) => `<th>${h}</th>`).join("");
+              const rows = tblLines
+                .slice(2)
+                .filter((r) => r.startsWith("|"))
+                .map((r) => `<tr>${splitRow(r).map((c) => `<td>${c}</td>`).join("")}</tr>`)
+                .join("");
+              return `<table class="md-table"><thead><tr>${headers}</tr></thead><tbody>${rows}</tbody></table>`;
+            }
             if (/^&gt;\s?/.test(fmt)) {
               return `<blockquote>${fmt.replace(/^&gt;\s?/gm, "").replace(/\n/g, "<br/>")}</blockquote>`;
             }

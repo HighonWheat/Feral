@@ -842,6 +842,10 @@ class FeralCommandCenter:
                 return {"status": "ok", "command": cmd, "thinking_mode": "fast", "entry": entry, "snapshot": self.get_full_snapshot()}
 
             res = self.execute_chat_mission(user_message=arg, max_steps=4, thinking_mode="fast")
+            for item in reversed(self.chat_ui_log):
+                if item["role"] == "user" and item["content"] == arg:
+                    item["content"] = f"/fast {arg}"
+                    break
             res["thinking_mode"] = "fast"
             res["command"] = cmd
             res["snapshot"] = self.get_full_snapshot()
@@ -866,6 +870,10 @@ class FeralCommandCenter:
                 f"with `read_file_lines`, fix the bug using `apply_diff_patch`, and re-run the tests to verify `exit_code=0`."
             )
             res = self.execute_chat_mission(user_message=mission, max_steps=6, thinking_mode="deep")
+            for item in reversed(self.chat_ui_log):
+                if item["role"] == "user" and item["content"] == mission:
+                    item["content"] = f"/fix {arg}".strip()
+                    break
             res["command"] = cmd
             res["snapshot"] = self.get_full_snapshot()
             return res
