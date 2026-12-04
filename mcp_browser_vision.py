@@ -155,32 +155,38 @@ class MCPBrowserVisionServer:
         return self.config
 
     def _search_local_doc_index(self, query: str) -> Optional[str]:
-        """Searches `DOC_INDEX` from `feral_core.py` for matching URLs or keywords."""
+        """Searches `DOC_INDEX` from `feral_core.py` only for high-precision offline doc hits."""
         q_lower = query.lower().strip()
         for url, (title, body) in DOC_INDEX.items():
-            if q_lower == url.lower() or q_lower in title.lower():
+            if q_lower == url.lower() or q_lower == title.lower():
                 return f"# {title}\nSource: {url}\n\n{body}\n[exit_code=0]"
 
-        # Token overlap match across DOC_INDEX
-        q_tokens = [t for t in re.split(r"\W+", q_lower) if len(t) >= 2]
+        generic = {"python", "powershell", "how", "what", "use", "using", "with", "from", "the", "and", "for", "code", "file", "run"}
+        q_tokens = list(dict.fromkeys(t for t in re.split(r"\W+", q_lower) if len(t) >= 3 and t not in generic))
+        if not q_tokens:
+            return None
+
         best_match = None
         best_score = 0
         for url, (title, body) in DOC_INDEX.items():
+            title_l = title.lower()
             hay = f"{url} {title} {body}".lower()
-            score = sum(2 if t in title.lower() else 1 for t in q_tokens if t in hay)
-            if score > best_score:
+            # Require strong title match on specific symbol (e.g., Select-String, rglob, unittest discover, ast.parse)
+            title_hits = sum(1 for t in q_tokens if t in title_l or t in url.lower())
+            score = sum(3 if (t in title_l or t in url.lower()) else 1 for t in q_tokens if t in hay)
+            if title_hits >= 1 and score > best_score:
                 best_score = score
                 best_match = (url, title, body)
 
-        if best_match is not None and best_score >= 2:
+        if best_match is not None and best_score >= 4:
             url, title, body = best_match
             return f"# {title}\nSource: {url}\n\n{body}\n[exit_code=0]"
         return None
 
-    def _search_searxng(self, query: str) -> Optional[str]:
+    def _search_searxng_list(self, query: str, max_results: int = 5) -> List[Dict[str, str]]:
         """Queries a local/self-hosted SearXNG JSON endpoint when enabled in the Integrations Panel."""
         if not self.config.searxng_enabled:
-            return None
+            return []
         try:
             with httpx.Client(timeout=6.0, headers={"User-Agent": self.config.user_agent}) as client:
                 resp = client.get(
@@ -189,17 +195,159 @@ class MCPBrowserVisionServer:
                 )
                 resp.raise_for_status()
                 data = resp.json()
-                results = data.get("results", [])[:5]
-                if not results:
-                    return None
-                out = [f"# SearXNG Search Results for: {query}\n"]
-                for idx, item in enumerate(results, 1):
-                    out.append(f"{idx}. **[{item.get('title', 'Result')}]({item.get('url', '')})**")
-                    if item.get("content"):
-                        out.append(f"   {item['content']}")
-                return "\n".join(out) + "\n[exit_code=0]"
+                out: List[Dict[str, str]] = []
+                for item in data.get("results", [])[:max_results]:
+                    u = str(item.get("url", "")).strip()
+                    if u.startswith(("http://", "https://")):
+                        out.append(
+                            {
+                                "title": str(item.get("title") or u).strip(),
+                                "url": u,
+                                "snippet": str(item.get("content") or "").strip(),
+                                "provider": "SearXNG",
+                            }
+                        )
+                return out
         except Exception:
-            return None
+            return []
+
+    def _search_duckduckgo_html(self, query: str, max_results: int = 5) -> List[Dict[str, str]]:
+        """Queries DuckDuckGo HTML endpoint; skips cleanly if rate-limited or challenged."""
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml",
+            "Accept-Language": "en-US,en;q=0.9",
+        }
+        try:
+            with httpx.Client(timeout=8.0, follow_redirects=True, headers=headers) as client:
+                resp = client.post("https://html.duckduckgo.com/html/", data={"q": query})
+                if resp.status_code != 200 or "anomaly-modal" in resp.text or "challenge-form" in resp.text:
+                    return []
+                soup = BeautifulSoup(resp.text, "html.parser")
+                results: List[Dict[str, str]] = []
+                for block in soup.select(".result"):
+                    a_tag = block.select_one("a.result__a")
+                    if not a_tag or not a_tag.get("href"):
+                        continue
+                    raw_href = str(a_tag["href"]).strip()
+                    if "uddg=" in raw_href:
+                        parsed_qs = urllib.parse.parse_qs(urllib.parse.urlparse(raw_href).query)
+                        raw_href = urllib.parse.unquote(parsed_qs.get("uddg", [raw_href])[0])
+                    if not raw_href.startswith(("http://", "https://")) or "duckduckgo.com/y.js" in raw_href:
+                        continue
+                    snip_el = block.select_one(".result__snippet")
+                    results.append(
+                        {
+                            "title": a_tag.get_text(" ", strip=True),
+                            "url": raw_href,
+                            "snippet": snip_el.get_text(" ", strip=True) if snip_el else "",
+                            "provider": "DuckDuckGo",
+                        }
+                    )
+                    if len(results) >= max_results:
+                        break
+                return results
+        except Exception:
+            return []
+
+    def _search_public_json_apis(self, query: str, max_results: int = 5) -> List[Dict[str, str]]:
+        """
+        Reliable zero-auth JSON search fallback combining Wikipedia MediaWiki API,
+        HackerNews Algolia Search API, and GitHub Repositories Search API.
+        """
+        results: List[Dict[str, str]] = []
+        headers = {"User-Agent": self.config.user_agent, "Accept": "application/json"}
+        with httpx.Client(timeout=7.0, follow_redirects=True, headers=headers) as client:
+            # 1. Wikipedia Search API
+            try:
+                w_resp = client.get(
+                    "https://en.wikipedia.org/w/api.php",
+                    params={
+                        "action": "query",
+                        "list": "search",
+                        "srsearch": query,
+                        "srlimit": 3,
+                        "format": "json",
+                    },
+                )
+                if w_resp.status_code == 200:
+                    for item in w_resp.json().get("query", {}).get("search", []):
+                        title = str(item.get("title", "")).strip()
+                        slug = urllib.parse.quote(title.replace(" ", "_"))
+                        clean_snip = BeautifulSoup(str(item.get("snippet", "")), "html.parser").get_text(" ", strip=True)
+                        if title:
+                            results.append(
+                                {
+                                    "title": f"{title} — Wikipedia",
+                                    "url": f"https://en.wikipedia.org/wiki/{slug}",
+                                    "snippet": clean_snip,
+                                    "provider": "Wikipedia",
+                                }
+                            )
+            except Exception:
+                pass
+
+            # 2. GitHub Public Repositories Search API
+            try:
+                gh_resp = client.get(
+                    "https://api.github.com/search/repositories",
+                    params={"q": query, "per_page": 2},
+                )
+                if gh_resp.status_code == 200:
+                    for repo in gh_resp.json().get("items", [])[:2]:
+                        html_url = str(repo.get("html_url", "")).strip()
+                        if html_url:
+                            results.append(
+                                {
+                                    "title": f"{repo.get('full_name')} (★ {repo.get('stargazers_count', 0)})",
+                                    "url": html_url,
+                                    "snippet": str(repo.get("description") or "GitHub repository").strip(),
+                                    "provider": "GitHub",
+                                }
+                            )
+            except Exception:
+                pass
+
+            # 3. HackerNews Algolia Tech Search API
+            try:
+                hn_resp = client.get(
+                    "https://hn.algolia.com/api/v1/search",
+                    params={"query": query, "tags": "story", "hitsPerPage": 3},
+                )
+                if hn_resp.status_code == 200:
+                    for hit in hn_resp.json().get("hits", []):
+                        u = str(hit.get("url") or f"https://news.ycombinator.com/item?id={hit.get('objectID')}").strip()
+                        t = str(hit.get("title") or "").strip()
+                        if t and u.startswith(("http://", "https://")):
+                            results.append(
+                                {
+                                    "title": t,
+                                    "url": u,
+                                    "snippet": f"HN discussion ({hit.get('points', 0)} pts, {hit.get('num_comments', 0)} comments)",
+                                    "provider": "HN/Algolia",
+                                }
+                            )
+            except Exception:
+                pass
+
+        # Deduplicate by URL
+        deduped: List[Dict[str, str]] = []
+        seen = set()
+        for r in results:
+            if r["url"] not in seen:
+                seen.add(r["url"])
+                deduped.append(r)
+        return deduped[:max_results]
+
+    def search_live_web(self, query: str, max_results: int = 5) -> List[Dict[str, str]]:
+        """Multi-provider live web search: SearXNG (if enabled) -> DuckDuckGo HTML -> Public JSON APIs."""
+        hits = self._search_searxng_list(query, max_results=max_results)
+        if hits:
+            return hits
+        hits = self._search_duckduckgo_html(query, max_results=max_results)
+        if hits:
+            return hits
+        return self._search_public_json_apis(query, max_results=max_results)
 
     def fetch_url_as_markdown(self, url: str) -> Tuple[str, str]:
         """Fetches `url` over HTTP(S) and converts the HTML response into clean Markdown."""
@@ -218,18 +366,21 @@ class MCPBrowserVisionServer:
     def web_research(self, query: str, url: str = "") -> str:
         """
         Executes Feral's `web_research(query, url="")` tool:
-          - If `url` is provided (or matches `DOC_INDEX`), returns the page as clean Markdown
-            and optionally captures a vision frame if `url` is a live HTTP(S) endpoint.
-          - Otherwise searches the local documentation index, SearXNG (if enabled), or live web.
+          - If `url` is provided (or matches `DOC_INDEX`), fetches the page as clean Markdown
+            and captures a `1280x800` Headless Chromium vision frame.
+          - Otherwise searches the live web (`search_live_web`), navigates to the top result URL
+            to extract clean article Markdown, and captures a live browser vision screenshot!
         """
         target_url = (url or "").strip()
+        if not target_url and query.strip().startswith(("http://", "https://")):
+            target_url = query.strip()
 
         # 1. Exact match in DOC_INDEX
         if target_url and target_url in DOC_INDEX:
             title, body = DOC_INDEX[target_url]
             return f"# {title}\nSource: {target_url}\n\n{body}\n[exit_code=0]"
 
-        # 2. Live HTTP(S) URL fetch
+        # 2. Direct live HTTP(S) URL fetch + Headless Chrome screenshot
         if target_url.startswith(("http://", "https://")):
             try:
                 title, md = self.fetch_url_as_markdown(target_url)
@@ -239,17 +390,48 @@ class MCPBrowserVisionServer:
             except Exception as e:
                 return f"ERROR: Failed to fetch {target_url}: {e}\n[exit_code=1]"
 
-        # 3. Search local documentation index
+        # 3. High-precision local documentation cache check (fast path for offline unit tests)
         doc_hit = self._search_local_doc_index(query)
         if doc_hit is not None:
             return doc_hit
 
-        # 4. Search SearXNG if enabled in Integrations Panel
-        searx_hit = self._search_searxng(query)
-        if searx_hit is not None:
-            return searx_hit
+        # 4. Live Multi-Provider Web Search + Top-Result Browser Navigation & Vision Capture
+        hits = self.search_live_web(query, max_results=5)
+        if not hits:
+            return f"ERROR: No live web results reachable for `{query}`.\n[exit_code=1]"
 
-        return f"No local documentation entry matched `{query}` (enable SearXNG or pass a direct `url`).\n[exit_code=0]"
+        provider_name = hits[0].get("provider", "Web")
+        out_lines: List[str] = [f"# Web Research: {query} (via {provider_name})\n", "## Top Search Results"]
+        for idx, item in enumerate(hits, 1):
+            out_lines.append(f"{idx}. **[{item['title']}]({item['url']})**")
+            if item.get("snippet"):
+                out_lines.append(f"   {item['snippet']}")
+
+        # Visit the #1 result (or #2 if #1 fails) in the browser to extract full page Markdown + screenshot
+        inspected_md = ""
+        inspected_url = ""
+        inspected_title = ""
+        for cand in hits[:2]:
+            cand_url = cand["url"]
+            try:
+                inspected_title, page_md = self.fetch_url_as_markdown(cand_url)
+                inspected_url = cand_url
+                inspected_md = page_md[:3600]
+                if self.config.vision_screenshots_enabled:
+                    self.capture_page_vision(
+                        cand_url,
+                        pre_fetched_title=inspected_title,
+                        pre_fetched_md=inspected_md,
+                    )
+                break
+            except Exception:
+                continue
+
+        if inspected_md:
+            out_lines.append(f"\n## Inspected Page Content — [{inspected_title}]({inspected_url})\n")
+            out_lines.append(inspected_md)
+
+        return "\n".join(out_lines) + "\n[exit_code=0]"
 
     def capture_page_vision(
         self,
@@ -481,6 +663,13 @@ def main():
     print(f"   - Capture Backend                : {frame.capture_backend}")
     print(f"   - Viewport Resolution & Size     : {frame.width}x{frame.height} PNG ({frame.file_size_kb:.2f} KiB at `{frame.screenshot_path}`)")
     assert frame.width == 1280 and frame.height == 800 and frame.file_size_kb > 1.0
+
+    print("\n5. Testing Live Internet Search + Automatic Top-Page Crawl & Headless Chrome Capture...")
+    live_search_res = server.call_tool("web_research", {"query": "FastAPI Python web framework"})
+    print(f"   - Live Search Header             : {live_search_res.splitlines()[0]}")
+    print(f"   - Total Vision Frames Captured   : {len(server.vision_frames)} (latest=`{server.vision_frames[-1].url}`)")
+    assert "Top Search Results" in live_search_res and "https://" in live_search_res
+    assert len(server.vision_frames) >= 2
 
     # Clean up test screenshot artifact so workspace stays tidy
     if server.screenshot_dir.exists():
