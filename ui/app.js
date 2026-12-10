@@ -12,7 +12,42 @@ const state = {
   slashOpen: false,
   slashFiltered: [],
   slashIndex: 0,
+  activeSessionId: null,
+  sessions: [],
+  isGenerating: false,
+  pendingAttachments: [],
+  mentionOpen: false,
+  mentionItems: [],
+  mentionIndex: 0,
+  mentionTokenStart: -1,
+  mentionTimer: null,
+  workspaceFilesCache: [],
+  cmdkOpen: false,
+  cmdkItems: [],
+  cmdkIndex: 0,
+  editingEntryId: null,
+  speakingEntryId: null,
+  speechRec: null,
+  isRecordingVoice: false,
 };
+
+let toastTimer = null;
+function showToast(text) {
+  const el = document.getElementById("studio-toast");
+  if (!el) return;
+  el.textContent = text;
+  el.classList.remove("hidden");
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.add("hidden"), 2500);
+}
+
+function setGeneratingUI(active) {
+  state.isGenerating = Boolean(active);
+  const stopBtn = document.getElementById("btn-stop-chat");
+  const sendBtn = document.getElementById("btn-send-chat");
+  if (stopBtn) stopBtn.classList.toggle("hidden", !state.isGenerating);
+  if (sendBtn) sendBtn.disabled = state.isGenerating;
+}
 
 function escapeHtml(str) {
   return String(str ?? "")
@@ -187,6 +222,14 @@ function applySnapshot(snap) {
   document.getElementById("top-vram-text").textContent = `${allocGb} / ${totalGb} GB`;
   document.getElementById("top-watchdog-text").textContent = `Temp ${(wd.current_temperature ?? 0).toFixed(2)}`;
 
+  if (snap.workspace_root) {
+    const wsPill = document.getElementById("active-workspace-pill");
+    const wsLbl = document.getElementById("active-workspace-label");
+    const parts = String(snap.workspace_root).replace(/\\/g, "/").split("/").filter(Boolean);
+    if (wsLbl) wsLbl.textContent = parts[parts.length - 1] || snap.workspace_root;
+    if (wsPill) wsPill.title = `${snap.workspace_root} (click to switch folder)`;
+  }
+
   renderChatHub(snap.chat_hub);
   renderAgentsBoard(snap.agents_board);
   renderKnowledgeBase(snap.knowledge_base);
@@ -248,22 +291,294 @@ function renderChatHub(chatHub) {
   document.getElementById("compaction-pass-label").textContent = `Compaction #${comp.compaction_count || 0}`;
   document.getElementById("ctx-agent-state-md").textContent = comp.agent_state_markdown || "# AGENT_STATE.md";
 
+  if (chatHub.active_session_id) {
+    state.activeSessionId = chatHub.active_session_id;
+  }
+  if (Array.isArray(chatHub.sessions)) {
+    state.sessions = chatHub.sessions;
+    renderSessionThreadsList();
+  }
+  if (typeof chatHub.is_generating === "boolean") {
+    setGeneratingUI(chatHub.is_generating);
+  }
+  if ("thinking_mode" in chatHub && chatHub.thinking_mode !== undefined) {
+    setThinkingMode(chatHub.thinking_mode);
+  }
+
   if (!state.streamingCardEl) {
     const streamEl = document.getElementById("chat-stream");
     if (Array.isArray(chatHub.messages) && chatHub.messages.length > 0) {
-      streamEl.innerHTML = chatHub.messages.map(renderChatMessageCard).join("");
-      streamEl.scrollTop = streamEl.scrollHeight;
+      const total = chatHub.messages.length;
+      streamEl.innerHTML = chatHub.messages.map((m, idx) => renderChatMessageCard(m, idx, total)).join("");
+      if (state.editingEntryId === null) {
+        streamEl.scrollTop = streamEl.scrollHeight;
+      }
     } else {
       streamEl.innerHTML = EMPTY_HERO_HTML;
     }
   }
 }
 
-function renderChatMessageCard(entry) {
+function renderSessionThreadsList() {
+  const listEl = document.getElementById("session-threads-list");
+  if (!listEl) return;
+  if (!state.sessions || state.sessions.length === 0) {
+    listEl.innerHTML = `<div style="padding:4px 10px;font-size:11.5px;color:var(--text-muted);">Current thread</div>`;
+    return;
+  }
+  listEl.innerHTML = state.sessions
+    .map((s) => {
+      const isAct = s.session_id === state.activeSessionId;
+      const pinIcon = s.pinned ? `<span class="thread-pin-dot" title="Pinned">&#9733;</span>` : "";
+      return `
+        <div class="thread-row ${isAct ? "active" : ""}"
+             onclick="activateSessionThread('${escapeHtml(s.session_id)}')"
+             ondblclick="promptRenameSession(event, '${escapeHtml(s.session_id)}')"
+             title="${escapeHtml(s.title)} (double-click to rename)">
+          <span class="thread-title-text">${pinIcon}${escapeHtml(s.title)}</span>
+          <span class="thread-row-actions" onclick="event.stopPropagation()">
+            <button type="button" class="thread-mini-btn" title="${s.pinned ? "Unpin" : "Pin"}" onclick="togglePinSession('${escapeHtml(s.session_id)}', ${!s.pinned})">${s.pinned ? "&#9733;" : "&#9734;"}</button>
+            <button type="button" class="thread-mini-btn" title="Delete thread" onclick="deleteSessionThread('${escapeHtml(s.session_id)}')">&times;</button>
+          </span>
+        </div>
+      `;
+    })
+    .join("");
+}
+
+window.createNewSessionThread = async function () {
+  state.editingEntryId = null;
+  const res = await fetch("/api/sessions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ title: "New thread" }),
+  });
+  if (res.ok) {
+    const data = await res.json();
+    if (data.snapshot) applySnapshot(data.snapshot);
+    document.getElementById("chat-input")?.focus();
+  }
+};
+
+window.activateSessionThread = async function (sessionId) {
+  if (!sessionId || sessionId === state.activeSessionId) return;
+  state.editingEntryId = null;
+  const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/activate`, { method: "POST" });
+  if (res.ok) {
+    const data = await res.json();
+    if (data.snapshot) applySnapshot(data.snapshot);
+    const chatTab = document.querySelector('.nav-tab[data-target="view-chat"]');
+    if (chatTab && !chatTab.classList.contains("active")) chatTab.click();
+  }
+};
+
+window.togglePinSession = async function (sessionId, pinned) {
+  const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ pinned }),
+  });
+  if (res.ok) {
+    const data = await res.json();
+    if (data.snapshot) applySnapshot(data.snapshot);
+  }
+};
+
+window.promptRenameSession = async function (ev, sessionId) {
+  ev.stopPropagation();
+  const curr = state.sessions.find((x) => x.session_id === sessionId);
+  const nextTitle = window.prompt("Rename thread:", curr ? curr.title : "");
+  if (!nextTitle || !nextTitle.trim()) return;
+  const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ title: nextTitle.trim() }),
+  });
+  if (res.ok) {
+    const data = await res.json();
+    if (data.snapshot) applySnapshot(data.snapshot);
+  }
+};
+
+window.deleteSessionThread = async function (sessionId) {
+  const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}`, { method: "DELETE" });
+  if (res.ok) {
+    const data = await res.json();
+    if (data.snapshot) applySnapshot(data.snapshot);
+    showToast("Thread removed");
+  }
+};
+
+window.exportActiveSessionMarkdown = async function () {
+  const sid = state.activeSessionId;
+  if (!sid) return;
+  const res = await fetch(`/api/sessions/${encodeURIComponent(sid)}/export?format=md`);
+  if (!res.ok) return;
+  const mdText = await res.text();
+  downloadMarkdownBlob(mdText, `feral-${sid}.md`);
+  showToast("Exported conversation as Markdown");
+};
+
+function downloadMarkdownBlob(mdText, filename) {
+  const blob = new Blob([mdText], { type: "text/markdown;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
+window.copyRawMessage = function (btnEl, encodedText) {
+  const decoded = decodeURIComponent(encodedText);
+  navigator.clipboard.writeText(decoded).then(() => {
+    const prev = btnEl.textContent;
+    btnEl.textContent = "Copied";
+    setTimeout(() => {
+      btnEl.textContent = prev;
+    }, 1300);
+  });
+};
+
+window.startEditUserTurn = function (entryId) {
+  state.editingEntryId = entryId;
+  if (state.snapshot?.chat_hub) renderChatHub(state.snapshot.chat_hub);
+  setTimeout(() => document.getElementById(`inline-edit-ta-${entryId}`)?.focus(), 20);
+};
+
+window.cancelEditUserTurn = function () {
+  state.editingEntryId = null;
+  if (state.snapshot?.chat_hub) renderChatHub(state.snapshot.chat_hub);
+};
+
+window.submitEditUserTurn = async function (entryId) {
+  const ta = document.getElementById(`inline-edit-ta-${entryId}`);
+  const text = ta ? ta.value.trim() : "";
+  if (!text) return;
+  state.editingEntryId = null;
+  setGeneratingUI(true);
+  try {
+    const res = await fetch("/api/chat/edit", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        entry_id: entryId,
+        message: text,
+        max_steps: 5,
+        thinking_mode: state.thinkingMode,
+      }),
+    });
+    const data = await res.json();
+    state.streamingCardEl = null;
+    if (!res.ok) {
+      showToast(data.detail || "Unable to edit turn");
+      await refreshSnapshot();
+      return;
+    }
+    if (data.snapshot) applySnapshot(data.snapshot);
+  } finally {
+    setGeneratingUI(false);
+  }
+};
+
+window.regenerateLastResponse = async function () {
+  if (state.isGenerating) return;
+  setGeneratingUI(true);
+  try {
+    const res = await fetch("/api/chat/regenerate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        max_steps: 5,
+        thinking_mode: state.thinkingMode,
+      }),
+    });
+    const data = await res.json();
+    state.streamingCardEl = null;
+    if (!res.ok) {
+      showToast(data.detail || "Unable to regenerate");
+      return;
+    }
+    if (data.steps && data.steps.length > 0) {
+      const lastStep = data.steps[data.steps.length - 1];
+      document.getElementById("last-speed-badge").textContent = `${lastStep.tokens_per_sec} tok/s`;
+    }
+    if (data.snapshot) applySnapshot(data.snapshot);
+  } finally {
+    setGeneratingUI(false);
+  }
+};
+
+window.stopActiveGeneration = async function () {
+  await fetch("/api/chat/stop", { method: "POST" });
+  setGeneratingUI(false);
+  showToast("Stopping generation…");
+};
+
+window.toggleSpeakMessage = function (entryId, encodedText) {
+  if (!("speechSynthesis" in window)) {
+    showToast("Speech synthesis not supported in this browser");
+    return;
+  }
+  if (window.speechSynthesis.speaking && state.speakingEntryId === entryId) {
+    window.speechSynthesis.cancel();
+    state.speakingEntryId = null;
+    if (state.snapshot?.chat_hub) renderChatHub(state.snapshot.chat_hub);
+    return;
+  }
+  window.speechSynthesis.cancel();
+  const plain = decodeURIComponent(encodedText)
+    .replace(/```[\s\S]*?```/g, " Code block omitted. ")
+    .replace(/[#*_`>|]/g, " ")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1");
+  const utter = new SpeechSynthesisUtterance(plain);
+  state.speakingEntryId = entryId;
+  utter.onend = () => {
+    state.speakingEntryId = null;
+    if (state.snapshot?.chat_hub) renderChatHub(state.snapshot.chat_hub);
+  };
+  window.speechSynthesis.speak(utter);
+  if (state.snapshot?.chat_hub) renderChatHub(state.snapshot.chat_hub);
+};
+
+function renderChatMessageCard(entry, idx = 0, totalMsgs = 1) {
+  const encodedContent = encodeURIComponent(entry.content || "");
   if (entry.role === "user") {
+    const attPills =
+      Array.isArray(entry.attachments) && entry.attachments.length > 0
+        ? `<div class="msg-attachments-row">${entry.attachments
+            .map((a) => `<span class="msg-file-chip">${escapeHtml(a)}</span>`)
+            .join("")}</div>`
+        : "";
+
+    if (typeof entry.id === "number" && state.editingEntryId === entry.id) {
+      return `
+        <div class="msg-card user">
+          <div class="inline-edit-box">
+            <textarea id="inline-edit-ta-${entry.id}" class="textarea-control" style="min-height:68px;font-family:var(--font-sans);">${escapeHtml(entry.content || "")}</textarea>
+            <div style="display:flex;justify-content:flex-end;gap:8px;">
+              <button type="button" class="btn-secondary" style="padding:4px 10px;font-size:12px;" onclick="cancelEditUserTurn()">Cancel</button>
+              <button type="button" class="btn-primary" style="padding:4px 12px;font-size:12px;" onclick="submitEditUserTurn(${entry.id})">Save &amp; resend</button>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    const editBtn =
+      typeof entry.id === "number"
+        ? `<button type="button" class="msg-action-btn" onclick="startEditUserTurn(${entry.id})">Edit</button>`
+        : "";
     return `
       <div class="msg-card user">
+        ${attPills}
         <div class="user-bubble">${renderMarkdownWithCodeBlocks(entry.content)}</div>
+        <div class="msg-actions-bar">
+          <button type="button" class="msg-action-btn" onclick="copyRawMessage(this, '${encodedContent}')">Copy</button>
+          ${editBtn}
+        </div>
       </div>
     `;
   }
@@ -317,6 +632,28 @@ function renderChatMessageCard(entry) {
     ? `<div class="md-content">${renderMarkdownWithCodeBlocks(entry.content)}</div>`
     : "";
 
+  const isLatestAssistant = idx === totalMsgs - 1;
+  const isSpeaking = typeof entry.id === "number" && state.speakingEntryId === entry.id;
+  const actionsBlock = entry.content
+    ? `
+      <div class="msg-actions-bar">
+        <button type="button" class="msg-action-btn" onclick="copyRawMessage(this, '${encodedContent}')">Copy</button>
+        ${
+          isLatestAssistant
+            ? `<button type="button" class="msg-action-btn" onclick="regenerateLastResponse()">Regenerate</button>`
+            : ""
+        }
+        ${
+          typeof entry.id === "number"
+            ? `<button type="button" class="msg-action-btn" onclick="toggleSpeakMessage(${entry.id}, '${encodedContent}')">${
+                isSpeaking ? "Stop audio" : "Read aloud"
+              }</button>`
+            : ""
+        }
+      </div>
+    `
+    : "";
+
   const speedLabel = entry.tokens_per_sec ? `${entry.tokens_per_sec} tok/s` : "";
 
   return `
@@ -329,6 +666,7 @@ function renderChatMessageCard(entry) {
       ${toolBlock}
       ${visionBlock}
       ${ansBlock}
+      ${actionsBlock}
     </div>
   `;
 }
@@ -668,6 +1006,8 @@ function connectWebSocket() {
       state.streamingThinkText = "";
       state.streamingAnswerText = "";
       refreshSnapshot();
+    } else if (msg.type === "generation_state") {
+      setGeneratingUI(msg.is_generating);
     } else if (msg.type === "agent_card_updated") {
       refreshSnapshot();
     } else if (msg.type === "kb_embedding_progress") {
@@ -847,6 +1187,33 @@ const SLASH_COMMANDS = [
     icon: SLASH_ICONS.rollback,
     instantIfNoArgs: true,
     keywords: "git undo revert reset checkpoint",
+  },
+  {
+    name: "new",
+    argHint: "[title]",
+    desc: "Start a fresh persistent thread while keeping past threads in the sidebar",
+    category: "Workspace",
+    icon: SLASH_ICONS.fast,
+    instantIfNoArgs: true,
+    keywords: "thread session create conversation",
+  },
+  {
+    name: "export",
+    argHint: "",
+    desc: "Download the active conversation thread as a clean Markdown (.md) file",
+    category: "Workspace",
+    icon: SLASH_ICONS.kb,
+    instantIfNoArgs: true,
+    keywords: "download save markdown transcript share",
+  },
+  {
+    name: "workspace",
+    argHint: "[folder_path]",
+    desc: "Show or switch Feral's active local repository directory",
+    category: "Workspace",
+    icon: SLASH_ICONS.map,
+    instantIfNoArgs: false,
+    keywords: "folder directory repo cwd switch path",
   },
   {
     name: "clear",
@@ -1053,8 +1420,7 @@ async function executeSlashCommand(rawText) {
     streamEl.scrollTop = streamEl.scrollHeight;
   }
 
-  const btn = document.getElementById("btn-send-chat");
-  btn.disabled = true;
+  setGeneratingUI(true);
   try {
     const collection_id = document.getElementById("kb-target-collection")?.value || "feral-core-specs";
     const res = await fetch("/api/slash/execute", {
@@ -1066,6 +1432,10 @@ async function executeSlashCommand(rawText) {
     state.streamingCardEl = null;
     if (pendingEl) pendingEl.remove();
 
+    if (data.export_markdown) {
+      downloadMarkdownBlob(data.export_markdown, `feral-${data.session_id || "thread"}.md`);
+      showToast("Exported conversation as Markdown");
+    }
     if ("thinking_mode" in data) {
       setThinkingMode(data.thinking_mode);
     }
@@ -1085,15 +1455,364 @@ async function executeSlashCommand(rawText) {
       applySnapshot(data.snapshot);
     }
   } finally {
-    btn.disabled = false;
+    setGeneratingUI(false);
   }
   return true;
+}
+
+/* ==========================================================================
+   @FILE WORKSPACE MENTION AUTOCOMPLETE, FILE ATTACHMENTS & CTRL+K PALETTE
+   ========================================================================== */
+function closeMentionMenu() {
+  state.mentionOpen = false;
+  const el = document.getElementById("mention-menu");
+  if (el) el.classList.add("hidden");
+}
+
+async function fetchWorkspaceFiles(query = "") {
+  try {
+    const res = await fetch(`/api/workspace/files?q=${encodeURIComponent(query)}&limit=25`);
+    if (!res.ok) return [];
+    const data = await res.json();
+    const files = data.files || [];
+    if (!query) state.workspaceFilesCache = files;
+    return files;
+  } catch {
+    return [];
+  }
+}
+
+function updateMentionMenuFromInput() {
+  const input = document.getElementById("chat-input");
+  if (!input) return;
+  const cursor = input.selectionStart ?? input.value.length;
+  const before = input.value.slice(0, cursor);
+  const m = before.match(/(?:^|\s)@([A-Za-z0-9_./\\-]*)$/);
+  if (!m) {
+    closeMentionMenu();
+    return;
+  }
+  const q = m[1];
+  state.mentionTokenStart = cursor - q.length - 1; // index of `@`
+  if (state.mentionTimer) clearTimeout(state.mentionTimer);
+  state.mentionTimer = setTimeout(async () => {
+    const files = await fetchWorkspaceFiles(q);
+    if (files.length === 0) {
+      closeMentionMenu();
+      return;
+    }
+    state.mentionItems = files;
+    state.mentionIndex = Math.min(state.mentionIndex, files.length - 1);
+    state.mentionOpen = true;
+    renderMentionMenu();
+  }, 45);
+}
+
+function renderMentionMenu() {
+  const menuEl = document.getElementById("mention-menu");
+  const listEl = document.getElementById("mention-list");
+  if (!menuEl || !listEl) return;
+  if (!state.mentionOpen || state.mentionItems.length === 0) {
+    menuEl.classList.add("hidden");
+    return;
+  }
+  menuEl.classList.remove("hidden");
+  listEl.innerHTML = state.mentionItems
+    .map((f, idx) => {
+      const kb = (f.size_bytes / 1024).toFixed(1);
+      return `
+        <div class="slash-item ${idx === state.mentionIndex ? "active" : ""}"
+             role="option"
+             onmouseenter="onMentionHover(${idx})"
+             onmousedown="onMentionPick(event, ${idx})">
+          <div class="slash-item-left">
+            <div class="slash-icon" style="font-family:var(--font-mono);font-size:12px;">@</div>
+            <div style="min-width:0;">
+              <div class="slash-cmd-line">
+                <span class="slash-cmd-name">@${escapeHtml(f.path)}</span>
+              </div>
+              <div class="slash-cmd-desc">Inject numbered file context into prompt</div>
+            </div>
+          </div>
+          <span class="slash-cat-pill">${kb} KB</span>
+        </div>
+      `;
+    })
+    .join("");
+  listEl.querySelector(".slash-item.active")?.scrollIntoView({ block: "nearest" });
+}
+
+window.onMentionHover = function (idx) {
+  state.mentionIndex = idx;
+  document.querySelectorAll("#mention-list .slash-item").forEach((el, i) => {
+    el.classList.toggle("active", i === idx);
+  });
+};
+
+window.onMentionPick = function (ev, idx) {
+  ev.preventDefault();
+  applyMentionSelection(idx);
+};
+
+function applyMentionSelection(idx) {
+  const item = state.mentionItems[idx];
+  const input = document.getElementById("chat-input");
+  if (!item || !input) return;
+  const cursor = input.selectionStart ?? input.value.length;
+  const start = state.mentionTokenStart >= 0 ? state.mentionTokenStart : cursor;
+  const inserted = `@${item.path} `;
+  input.value = input.value.slice(0, start) + inserted + input.value.slice(cursor);
+  const nextPos = start + inserted.length;
+  closeMentionMenu();
+  input.focus();
+  input.setSelectionRange(nextPos, nextPos);
+  autoResizeComposer();
+}
+
+function renderAttachmentChips() {
+  const box = document.getElementById("composer-attachments");
+  if (!box) return;
+  if (state.pendingAttachments.length === 0) {
+    box.classList.add("hidden");
+    box.innerHTML = "";
+    return;
+  }
+  box.classList.remove("hidden");
+  box.innerHTML = state.pendingAttachments
+    .map(
+      (a, idx) => `
+      <span class="attachment-chip">
+        <span>${escapeHtml(a.filename)}</span>
+        <button type="button" title="Remove attachment" onclick="removeAttachmentChip(${idx})">&times;</button>
+      </span>
+    `
+    )
+    .join("");
+}
+
+window.removeAttachmentChip = function (idx) {
+  state.pendingAttachments.splice(idx, 1);
+  renderAttachmentChips();
+};
+
+async function addFilesToComposer(fileList) {
+  for (const file of Array.from(fileList || [])) {
+    if (file.size > 512 * 1024) {
+      showToast(`Skipped ${file.name} (> 512 KB)`);
+      continue;
+    }
+    const text = await file.text();
+    state.pendingAttachments.push({ filename: file.name, content: text });
+  }
+  renderAttachmentChips();
+}
+
+function autoResizeComposer() {
+  const el = document.getElementById("chat-input");
+  if (!el) return;
+  el.style.height = "auto";
+  el.style.height = `${Math.min(180, Math.max(44, el.scrollHeight))}px`;
+}
+
+function toggleVoiceDictation() {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  const btn = document.getElementById("btn-voice-input");
+  if (!SR) {
+    showToast("Browser Speech-to-Text not available here");
+    return;
+  }
+  if (state.isRecordingVoice && state.speechRec) {
+    state.speechRec.stop();
+    return;
+  }
+  const rec = new SR();
+  rec.lang = "en-US";
+  rec.interimResults = false;
+  rec.maxAlternatives = 1;
+  state.speechRec = rec;
+  state.isRecordingVoice = true;
+  if (btn) btn.classList.add("recording");
+  showToast("Listening… speak your prompt");
+
+  rec.onresult = (ev) => {
+    const transcript = ev.results?.[0]?.[0]?.transcript || "";
+    if (transcript) {
+      const input = document.getElementById("chat-input");
+      input.value = (input.value ? input.value.trimEnd() + " " : "") + transcript;
+      autoResizeComposer();
+      input.focus();
+    }
+  };
+  rec.onerror = () => {
+    showToast("Voice dictation stopped");
+  };
+  rec.onend = () => {
+    state.isRecordingVoice = false;
+    if (btn) btn.classList.remove("recording");
+  };
+  rec.start();
+}
+
+async function openCmdk() {
+  state.cmdkOpen = true;
+  state.cmdkIndex = 0;
+  const modal = document.getElementById("cmdk-modal");
+  const input = document.getElementById("cmdk-input");
+  if (!modal || !input) return;
+  modal.classList.remove("hidden");
+  input.value = "";
+  if (state.workspaceFilesCache.length === 0) {
+    fetchWorkspaceFiles("").then(() => {
+      if (state.cmdkOpen) updateCmdkItems(input.value);
+    });
+  }
+  updateCmdkItems("");
+  input.focus();
+}
+
+function closeCmdk() {
+  state.cmdkOpen = false;
+  document.getElementById("cmdk-modal")?.classList.add("hidden");
+}
+
+function updateCmdkItems(query) {
+  const q = (query || "").trim().toLowerCase();
+  const pool = [];
+
+  // 1. Studio actions & views
+  const navActions = [
+    { label: "New conversation thread", sub: "Save current chat and open a fresh thread", tag: "Thread", run: () => window.createNewSessionThread() },
+    { label: "Export conversation as Markdown (.md)", sub: "Download full thread transcript", tag: "Export", run: () => window.exportActiveSessionMarkdown() },
+    { label: "Switch workspace folder…", sub: state.snapshot?.workspace_root || "Change active local directory", tag: "Workspace", run: () => promptSwitchWorkspace() },
+    { label: "Open Chat workspace", sub: "Main autonomous coding & research hub", tag: "View", run: () => document.querySelector('.nav-tab[data-target="view-chat"]')?.click() },
+    { label: "Open Autonomous Agents board", sub: "Sub-agent cards & SQLite Task DAG", tag: "View", run: () => document.querySelector('.nav-tab[data-target="view-agents"]')?.click() },
+    { label: "Open Knowledge Base", sub: "384-dim cosine vector collections", tag: "View", run: () => document.querySelector('.nav-tab[data-target="view-kb"]')?.click() },
+    { label: "Open Developer Workbenches", sub: "Diff ledger, Git checkpoints, PowerShell & Vision", tag: "View", run: () => document.querySelector('.nav-tab[data-target="view-workbenches"]')?.click() },
+    { label: "Toggle Context & tuning drawer", sub: "Model, system prompt, temperature & SVD steering", tag: "Tuning", run: () => document.getElementById("context-sidebar")?.classList.toggle("collapsed") },
+  ];
+  pool.push(...navActions);
+
+  // 2. Saved threads
+  for (const s of state.sessions || []) {
+    pool.push({
+      label: s.title,
+      sub: `${s.message_count || 0} messages · ${s.session_id}`,
+      tag: s.pinned ? "Pinned" : "Thread",
+      run: () => window.activateSessionThread(s.session_id),
+    });
+  }
+
+  // 3. Slash commands
+  for (const c of SLASH_COMMANDS) {
+    pool.push({
+      label: `/${c.name} ${c.argHint}`.trim(),
+      sub: c.desc,
+      tag: c.category,
+      run: () => {
+        document.querySelector('.nav-tab[data-target="view-chat"]')?.click();
+        const inp = document.getElementById("chat-input");
+        if (c.instantIfNoArgs) {
+          executeSlashCommand(`/${c.name}`);
+        } else if (inp) {
+          inp.value = `/${c.name} `;
+          inp.focus();
+        }
+      },
+    });
+  }
+
+  // 4. Workspace files
+  for (const f of state.workspaceFilesCache || []) {
+    pool.push({
+      label: `@${f.path}`,
+      sub: "Insert workspace file mention into chat composer",
+      tag: "File",
+      run: () => {
+        document.querySelector('.nav-tab[data-target="view-chat"]')?.click();
+        const inp = document.getElementById("chat-input");
+        if (inp) {
+          inp.value = (inp.value ? inp.value.trimEnd() + " " : "") + `@${f.path} `;
+          autoResizeComposer();
+          inp.focus();
+        }
+      },
+    });
+  }
+
+  state.cmdkItems = q
+    ? pool.filter((it) => it.label.toLowerCase().includes(q) || it.sub.toLowerCase().includes(q) || it.tag.toLowerCase().includes(q)).slice(0, 24)
+    : pool.slice(0, 18);
+  state.cmdkIndex = 0;
+  renderCmdkResults();
+}
+
+function renderCmdkResults() {
+  const box = document.getElementById("cmdk-results");
+  if (!box) return;
+  if (state.cmdkItems.length === 0) {
+    box.innerHTML = `<div style="padding:14px;text-align:center;color:var(--text-muted);font-size:13px;">No matching commands, threads, or files.</div>`;
+    return;
+  }
+  box.innerHTML = state.cmdkItems
+    .map(
+      (it, idx) => `
+      <div class="slash-item ${idx === state.cmdkIndex ? "active" : ""}"
+           onmouseenter="onCmdkHover(${idx})"
+           onmousedown="onCmdkPick(event, ${idx})">
+        <div class="slash-item-left">
+          <div style="min-width:0;">
+            <div class="slash-cmd-line"><span class="slash-cmd-name" style="font-family:var(--font-sans);">${escapeHtml(it.label)}</span></div>
+            <div class="slash-cmd-desc">${escapeHtml(it.sub)}</div>
+          </div>
+        </div>
+        <span class="slash-cat-pill">${escapeHtml(it.tag)}</span>
+      </div>
+    `
+    )
+    .join("");
+  box.querySelector(".slash-item.active")?.scrollIntoView({ block: "nearest" });
+}
+
+window.onCmdkHover = function (idx) {
+  state.cmdkIndex = idx;
+  document.querySelectorAll("#cmdk-results .slash-item").forEach((el, i) => {
+    el.classList.toggle("active", i === idx);
+  });
+};
+
+window.onCmdkPick = function (ev, idx) {
+  ev.preventDefault();
+  const chosen = state.cmdkItems[idx];
+  closeCmdk();
+  if (chosen && chosen.run) chosen.run();
+};
+
+async function promptSwitchWorkspace() {
+  const curr = state.snapshot?.workspace_root || "";
+  const nextPath = window.prompt("Switch active local workspace folder:", curr);
+  if (!nextPath || !nextPath.trim() || nextPath.trim() === curr) return;
+  const res = await fetch("/api/workspace/switch", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ path: nextPath.trim() }),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    showToast(data.detail || "Could not switch workspace");
+    return;
+  }
+  state.workspaceFilesCache = data.files || [];
+  if (data.snapshot) applySnapshot(data.snapshot);
+  showToast(`Workspace: ${data.workspace_root}`);
 }
 
 async function dispatchLLMChat(message, opts = {}) {
   const maxSteps = opts.maxSteps || 5;
   const thinkingMode = opts.thinkingMode ?? state.thinkingMode;
   const displayUserText = opts.displayUserText || message;
+  const attachmentsToSend = state.pendingAttachments.slice();
+  state.pendingAttachments = [];
+  renderAttachmentChips();
 
   const streamEl = document.getElementById("chat-stream");
   const emptyHero = document.getElementById("chat-empty-hero");
@@ -1101,12 +1820,16 @@ async function dispatchLLMChat(message, opts = {}) {
 
   streamEl.insertAdjacentHTML(
     "beforeend",
-    renderChatMessageCard({ id: "NOW", role: "user", content: displayUserText })
+    renderChatMessageCard({
+      id: "NOW",
+      role: "user",
+      content: displayUserText,
+      attachments: attachmentsToSend.map((a) => a.filename),
+    })
   );
   streamEl.scrollTop = streamEl.scrollHeight;
 
-  const btn = document.getElementById("btn-send-chat");
-  btn.disabled = true;
+  setGeneratingUI(true);
   try {
     const res = await fetch("/api/chat", {
       method: "POST",
@@ -1115,6 +1838,7 @@ async function dispatchLLMChat(message, opts = {}) {
         message,
         max_steps: maxSteps,
         thinking_mode: thinkingMode,
+        attachments: attachmentsToSend,
       }),
     });
     const data = await res.json();
@@ -1131,15 +1855,16 @@ async function dispatchLLMChat(message, opts = {}) {
       applySnapshot(data.snapshot);
     }
   } finally {
-    btn.disabled = false;
+    setGeneratingUI(false);
   }
 }
 
 window.sendChatMessage = async function (promptText) {
   const text = (promptText ?? document.getElementById("chat-input").value).trim();
-  if (!text) return;
+  if (!text && state.pendingAttachments.length === 0) return;
 
   closeSlashMenu();
+  closeMentionMenu();
 
   // Switch to Chat tab if invoked from left-rail quick tasks
   const chatTabBtn = document.querySelector('.nav-tab[data-target="view-chat"]');
@@ -1147,14 +1872,17 @@ window.sendChatMessage = async function (promptText) {
     chatTabBtn.click();
   }
 
-  document.getElementById("chat-input").value = "";
+  const chatInput = document.getElementById("chat-input");
+  chatInput.value = "";
+  chatInput.style.height = "";
 
-  if (text.startsWith("/")) {
-    const handled = await executeSlashCommand(text);
+  const effectiveText = text || "Review the attached file(s) and summarize key findings.";
+  if (effectiveText.startsWith("/")) {
+    const handled = await executeSlashCommand(effectiveText);
     if (handled) return;
   }
 
-  await dispatchLLMChat(text);
+  await dispatchLLMChat(effectiveText);
 };
 
 document.addEventListener("DOMContentLoaded", () => {
@@ -1218,14 +1946,83 @@ document.addEventListener("DOMContentLoaded", () => {
     b.addEventListener("click", () => window.sendChatMessage(b.dataset.prompt));
   });
   document.getElementById("btn-send-chat").addEventListener("click", () => window.sendChatMessage());
+  document.getElementById("btn-stop-chat")?.addEventListener("click", () => window.stopActiveGeneration());
+  document.getElementById("btn-export-md")?.addEventListener("click", () => window.exportActiveSessionMarkdown());
+  document.getElementById("btn-new-thread-rail")?.addEventListener("click", () => window.createNewSessionThread());
+  document.getElementById("active-workspace-pill")?.addEventListener("click", () => promptSwitchWorkspace());
+  document.getElementById("btn-open-cmdk")?.addEventListener("click", () => openCmdk());
+  document.getElementById("btn-voice-input")?.addEventListener("click", () => toggleVoiceDictation());
+
+  const attachBtn = document.getElementById("btn-attach-file");
+  const chatFileInput = document.getElementById("chat-file-input");
+  attachBtn?.addEventListener("click", () => chatFileInput?.click());
+  chatFileInput?.addEventListener("change", async (e) => {
+    if (e.target.files?.length) {
+      await addFilesToComposer(e.target.files);
+      chatFileInput.value = "";
+    }
+  });
+
+  const composerBox = document.querySelector(".chat-composer");
+  composerBox?.addEventListener("dragover", (e) => {
+    e.preventDefault();
+    composerBox.classList.add("dragover");
+  });
+  composerBox?.addEventListener("dragleave", () => composerBox.classList.remove("dragover"));
+  composerBox?.addEventListener("drop", async (e) => {
+    e.preventDefault();
+    composerBox.classList.remove("dragover");
+    if (e.dataTransfer?.files?.length) {
+      await addFilesToComposer(e.dataTransfer.files);
+    }
+  });
 
   const chatInputEl = document.getElementById("chat-input");
+  chatInputEl.addEventListener("paste", async (e) => {
+    if (e.clipboardData?.files?.length) {
+      e.preventDefault();
+      await addFilesToComposer(e.clipboardData.files);
+    }
+  });
+
   chatInputEl.addEventListener("input", () => {
+    autoResizeComposer();
     state.slashIndex = 0;
+    state.mentionIndex = 0;
     updateSlashMenuFromInput();
+    if (!state.slashOpen) {
+      updateMentionMenuFromInput();
+    } else {
+      closeMentionMenu();
+    }
   });
 
   chatInputEl.addEventListener("keydown", (e) => {
+    if (state.mentionOpen) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        state.mentionIndex = (state.mentionIndex + 1) % state.mentionItems.length;
+        renderMentionMenu();
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        state.mentionIndex = (state.mentionIndex - 1 + state.mentionItems.length) % state.mentionItems.length;
+        renderMentionMenu();
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closeMentionMenu();
+        return;
+      }
+      if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+        e.preventDefault();
+        applyMentionSelection(state.mentionIndex);
+        return;
+      }
+    }
+
     if (state.slashOpen) {
       if (e.key === "ArrowDown") {
         e.preventDefault();
@@ -1274,6 +2071,7 @@ document.addEventListener("DOMContentLoaded", () => {
   if (slashBtn) {
     slashBtn.addEventListener("click", (e) => {
       e.stopPropagation();
+      closeMentionMenu();
       if (state.slashOpen) {
         closeSlashMenu();
       } else {
@@ -1287,14 +2085,76 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
+  const mentionBtn = document.getElementById("btn-mention-trigger");
+  if (mentionBtn) {
+    mentionBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      closeSlashMenu();
+      if (state.mentionOpen) {
+        closeMentionMenu();
+      } else {
+        const val = chatInputEl.value;
+        chatInputEl.value = (val && !val.endsWith(" ") ? val + " " : val) + "@";
+        chatInputEl.focus();
+        state.mentionIndex = 0;
+        updateMentionMenuFromInput();
+      }
+    });
+  }
+
+  // Global Ctrl+K Palette & Esc-to-Stop Keyboard Shortcuts
+  const cmdkModal = document.getElementById("cmdk-modal");
+  const cmdkInput = document.getElementById("cmdk-input");
+  cmdkModal?.addEventListener("click", (e) => {
+    if (e.target === cmdkModal) closeCmdk();
+  });
+  cmdkInput?.addEventListener("input", (e) => updateCmdkItems(e.target.value));
+  cmdkInput?.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      closeCmdk();
+    } else if (e.key === "ArrowDown" && state.cmdkItems.length) {
+      e.preventDefault();
+      state.cmdkIndex = (state.cmdkIndex + 1) % state.cmdkItems.length;
+      renderCmdkResults();
+    } else if (e.key === "ArrowUp" && state.cmdkItems.length) {
+      e.preventDefault();
+      state.cmdkIndex = (state.cmdkIndex - 1 + state.cmdkItems.length) % state.cmdkItems.length;
+      renderCmdkResults();
+    } else if (e.key === "Enter" && state.cmdkItems.length) {
+      e.preventDefault();
+      const chosen = state.cmdkItems[state.cmdkIndex];
+      closeCmdk();
+      if (chosen && chosen.run) chosen.run();
+    }
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      if (state.cmdkOpen) closeCmdk();
+      else openCmdk();
+      return;
+    }
+    if (e.key === "Escape") {
+      if (state.cmdkOpen) {
+        closeCmdk();
+      } else if (state.isGenerating && !state.slashOpen && !state.mentionOpen) {
+        window.stopActiveGeneration();
+      }
+    }
+  });
+
   document.addEventListener("click", (e) => {
     if (state.slashOpen && !e.target.closest(".chat-composer")) {
       closeSlashMenu();
     }
+    if (state.mentionOpen && !e.target.closest(".chat-composer")) {
+      closeMentionMenu();
+    }
   });
   document.getElementById("btn-clear-chat").addEventListener("click", async () => {
-    await fetch("/api/chat/clear", { method: "POST" });
-    await refreshSnapshot();
+    await window.createNewSessionThread();
   });
 
   document.getElementById("btn-create-agent").addEventListener("click", async () => {
@@ -1461,7 +2321,12 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // Render synchronous boot state so immediate viewports & screenshots have populated data
   applySnapshot({
+    workspace_root: "E:/Qwen3.5 9b/outputs/command_center_workspace",
     chat_hub: {
+      active_session_id: "sess-default",
+      sessions: [
+        { session_id: "sess-default", title: "New thread", pinned: false, message_count: 0 },
+      ],
       messages: [],
       context_panel: {
         model_id: "Qwen3.5-9B-Feral-GRPO-DoRA",
@@ -1649,6 +2514,9 @@ document.addEventListener("DOMContentLoaded", () => {
     const chatInput = document.getElementById("chat-input");
     chatInput.value = "/";
     updateSlashMenuFromInput();
+  }
+  if (params.get("cmdk") === "open") {
+    openCmdk();
   }
 
   refreshSnapshot();
