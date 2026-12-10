@@ -19,6 +19,7 @@ Core local inference engine for Feral, powering both the autonomous multi-server
      Extracts `<think>...</think>`, parses `<tool_call>...</tool_call>`, validates against Feral's
      7-tool `TOOL_SCHEMA`, and formats `<tool_response>` observations for multi-turn ReAct loops.
 """
+import ast
 import json
 import os
 import re
@@ -39,6 +40,8 @@ from transformers import (
     AutoModelForCausalLM,
     AutoTokenizer,
     BitsAndBytesConfig,
+    StoppingCriteria,
+    StoppingCriteriaList,
     TextIteratorStreamer,
 )
 from transformers.utils import logging as hf_logging
@@ -83,10 +86,45 @@ class ParsedFeralTurn:
     final_answer: str
     is_valid_tool_call: bool
     validation_detail: str
+    attempted_tool_call: bool = False
+    aborted: bool = False
     tokens_generated: int = 0
     elapsed_sec: float = 0.0
     tokens_per_sec: float = 0.0
     vram_allocated_mib: float = 0.0
+
+
+class AbortableAgentStoppingCriteria(StoppingCriteria):
+    """
+    Halts local CUDA generation immediately when:
+      1. The user clicks Stop or an HTTP/SSE client disconnects (`abort_event.is_set()`), or
+      2. A complete `</tool_call>` tag is emitted, preventing trailing fake `<tool_response>` hallucinations.
+    """
+
+    def __init__(
+        self,
+        tokenizer: Any,
+        prompt_len: int,
+        abort_event: Optional[threading.Event] = None,
+        stop_on_tool_call: bool = True,
+    ):
+        super().__init__()
+        self.tokenizer = tokenizer
+        self.prompt_len = prompt_len
+        self.abort_event = abort_event
+        self.stop_on_tool_call = stop_on_tool_call
+
+    def __call__(self, input_ids: torch.LongTensor, scores: torch.FloatTensor, **kwargs: Any) -> bool:
+        if self.abort_event is not None and self.abort_event.is_set():
+            return True
+        if self.stop_on_tool_call:
+            total_len = input_ids.shape[1]
+            if total_len - self.prompt_len >= 3:
+                tail_start = max(self.prompt_len, total_len - 10)
+                tail_text = self.tokenizer.decode(input_ids[0, tail_start:], skip_special_tokens=False)
+                if "</tool_call>" in tail_text:
+                    return True
+        return False
 
 
 def list_available_local_models() -> List[Dict[str, Any]]:
@@ -136,11 +174,96 @@ def list_available_local_models() -> List[Dict[str, Any]]:
     return models
 
 
+def _strip_code_fences(raw_block: str) -> str:
+    s = raw_block.strip()
+    s = re.sub(r"^```(?:json|javascript|python|xml)?\s*", "", s, flags=re.I)
+    s = re.sub(r"\s*```$", "", s)
+    return s.strip()
+
+
+def _replace_python_literals_outside_quotes(s: str) -> str:
+    parts = re.split(r'("(?:\\.|[^"\\])*")', s)
+    for idx in range(0, len(parts), 2):
+        parts[idx] = re.sub(r"\bTrue\b", "true", parts[idx])
+        parts[idx] = re.sub(r"\bFalse\b", "false", parts[idx])
+        parts[idx] = re.sub(r"\bNone\b", "null", parts[idx])
+    return "".join(parts)
+
+
 def _repair_json_string(raw_json: str) -> str:
-    """Repairs minor JSON formatting artifacts (e.g. trailing commas before `}` or `]`)."""
-    s = raw_json.strip()
+    """Repairs common local-LLM JSON glitches (fences, trailing commas, Windows backslashes, Python literals)."""
+    s = _strip_code_fences(raw_json)
+    first_brace = s.find("{")
+    last_brace = s.rfind("}")
+    if first_brace != -1 and last_brace != -1 and last_brace > first_brace:
+        s = s[first_brace : last_brace + 1]
     s = re.sub(r",\s*([}\]])", r"\1", s)
     return s
+
+
+def _loads_resilient_tool_json(raw_block: str) -> Any:
+    """Attempts progressive JSON repair passes before falling back to safe Python literal parsing."""
+    base = _repair_json_string(raw_block)
+    candidates = [
+        base,
+        _replace_python_literals_outside_quotes(base),
+        re.sub(r'\\(?!["\\/bfnrt]|u[0-9a-fA-F]{4})', r"\\\\", _replace_python_literals_outside_quotes(base)),
+    ]
+    last_err: Optional[Exception] = None
+    for cand in candidates:
+        try:
+            return json.loads(cand)
+        except Exception as exc:
+            last_err = exc
+
+    try:
+        lit = ast.literal_eval(_strip_code_fences(raw_block))
+        if isinstance(lit, dict):
+            return lit
+    except Exception:
+        pass
+    if last_err is not None:
+        raise last_err
+    raise ValueError("Unable to parse tool call payload")
+
+
+def _parse_xml_function_fallback(inner: str) -> Optional[Dict[str, Any]]:
+    """Parses Qwen XML-style `<function=name><parameter=k>v</parameter></function>` tool calls."""
+    fn_match = re.search(r"<function=([a-zA-Z0-9_]+)>\s*(.*?)\s*</function>", inner, flags=re.S)
+    if not fn_match:
+        return None
+    fn_name = fn_match.group(1).strip()
+    body = fn_match.group(2)
+    args: Dict[str, Any] = {}
+    for pm in re.finditer(r"<parameter=([a-zA-Z0-9_]+)>\s*(.*?)\s*</parameter>", body, flags=re.S):
+        k = pm.group(1).strip()
+        v_raw = pm.group(2).strip()
+        if re.fullmatch(r"-?\d+", v_raw) and k in ("start_line", "end_line", "patch_id", "top_k"):
+            args[k] = int(v_raw)
+        else:
+            args[k] = v_raw
+    return {"name": fn_name, "arguments": args}
+
+
+def _coerce_tool_arg_types(tool_name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+    """Coerces stringified integer arguments (`"1"` -> `1`) for line-number tools."""
+    coerced = dict(args)
+    for int_key in ("start_line", "end_line", "patch_id", "top_k"):
+        if int_key in coerced and isinstance(coerced[int_key], str) and re.fullmatch(r"\s*-?\d+\s*", coerced[int_key]):
+            coerced[int_key] = int(coerced[int_key].strip())
+    if tool_name == "web_research" and "url" not in coerced:
+        coerced["url"] = ""
+    return coerced
+
+
+def build_tool_repair_feedback(turn: ParsedFeralTurn) -> str:
+    """Builds an actionable `<tool_response>` hint so Feral self-corrects malformed `<tool_call>` turns."""
+    schema_lines = ", ".join(f"{name}({', '.join(req)})" for name, req in VALID_TOOLS.items())
+    return (
+        f"ERROR: Malformed `<tool_call>` ({turn.validation_detail}). "
+        'Emit strictly valid JSON inside `<tool_call>{"name": "<tool>", "arguments": {...}}</tool_call>`. '
+        f"Available tools & required arguments: {schema_lines}\n[exit_code=1]"
+    )
 
 
 def parse_feral_output(text: str) -> ParsedFeralTurn:
@@ -155,22 +278,47 @@ def parse_feral_output(text: str) -> ParsedFeralTurn:
         if cleaned.endswith(stop_tok):
             cleaned = cleaned[: -len(stop_tok)].strip()
 
+    # Handle unclosed <think> if generation was aborted mid-thought
     think_match = re.search(r"<think>\s*(.*?)\s*</think>", cleaned, flags=re.S)
-    think_text = think_match.group(1).strip() if think_match else ""
+    if think_match:
+        think_text = think_match.group(1).strip()
+    elif "<think>" in cleaned and "</think>" not in cleaned:
+        think_text = cleaned.split("<think>", 1)[1].strip()
+    else:
+        think_text = ""
 
-    tc_match = re.search(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", cleaned, flags=re.S)
+    attempted_tc = "<tool_call>" in cleaned or "<function=" in cleaned
+    tc_match = re.search(r"<tool_call>\s*(.*?)\s*</tool_call>", cleaned, flags=re.S)
+    if tc_match is None and "<tool_call>" in cleaned:
+        # Unclosed <tool_call> (e.g. hit max_new_tokens right after closing JSON brace)
+        tail_candidate = cleaned.split("<tool_call>", 1)[1].strip()
+        if "{" in tail_candidate and "}" in tail_candidate:
+            tc_inner: Optional[str] = tail_candidate
+        else:
+            tc_inner = None
+    else:
+        tc_inner = tc_match.group(1) if tc_match else None
+
     tool_call_obj: Optional[Dict[str, Any]] = None
     is_valid_tc = False
     detail = "final_answer"
 
-    if tc_match:
-        raw_json = _repair_json_string(tc_match.group(1))
+    if tc_inner is not None or "<function=" in cleaned:
+        payload_str = tc_inner if tc_inner is not None else cleaned
         try:
-            parsed = json.loads(raw_json)
+            parsed = _parse_xml_function_fallback(payload_str)
+            if parsed is None:
+                parsed = _loads_resilient_tool_json(payload_str)
             if isinstance(parsed, dict) and "name" in parsed and "arguments" in parsed:
-                t_name = parsed["name"]
+                t_name = str(parsed["name"]).strip()
                 t_args = parsed["arguments"]
+                if isinstance(t_args, str):
+                    try:
+                        t_args = _loads_resilient_tool_json(t_args)
+                    except Exception:
+                        pass
                 if t_name in VALID_TOOLS and isinstance(t_args, dict):
+                    t_args = _coerce_tool_arg_types(t_name, t_args)
                     missing = [k for k in VALID_TOOLS[t_name] if k not in t_args]
                     if not missing:
                         tool_call_obj = {"name": t_name, "arguments": t_args}
@@ -184,10 +332,14 @@ def parse_feral_output(text: str) -> ParsedFeralTurn:
                 detail = "invalid_tool_call_keys"
         except Exception as e:
             detail = f"json_decode_error:{e}"
+    elif attempted_tc:
+        detail = "incomplete_tool_call_tag"
 
-    # Extract final answer by stripping `<think>...</think>` and `<tool_call>...</tool_call>`
+    # Extract final answer by stripping `<think>...</think>` and `<tool_call>...</tool_call>` (including unclosed tags)
     answer_text = re.sub(r"<think>.*?</think>", "", cleaned, flags=re.S)
-    answer_text = re.sub(r"<tool_call>.*?</tool_call>", "", answer_text, flags=re.S).strip()
+    answer_text = re.sub(r"<think>.*$", "", answer_text, flags=re.S)
+    answer_text = re.sub(r"<tool_call>.*?</tool_call>", "", answer_text, flags=re.S)
+    answer_text = re.sub(r"<tool_call>.*$", "", answer_text, flags=re.S).strip()
 
     return ParsedFeralTurn(
         raw_text=cleaned,
@@ -196,6 +348,7 @@ def parse_feral_output(text: str) -> ParsedFeralTurn:
         final_answer=answer_text,
         is_valid_tool_call=is_valid_tc,
         validation_detail=detail,
+        attempted_tool_call=attempted_tc,
     )
 
 
@@ -215,6 +368,7 @@ class FeralLLMClient:
         self.norm_cache_path = Path(norm_cache_path)
         self.device = device
         self.config_state = GenerationConfigState()
+        self._abort_event = threading.Event()
 
         self.tokenizer = AutoTokenizer.from_pretrained(str(ROOT))
         if self.tokenizer.pad_token_id is None:
@@ -331,6 +485,18 @@ class FeralLLMClient:
             self.steerer.update_steering(enabled=clamped > 1e-4, scale=clamped)
         return self.config_state
 
+    def request_abort(self) -> None:
+        """Signals any active `generate_turn` or `stream_turn` pass to halt after the current token."""
+        self._abort_event.set()
+
+    def clear_abort(self) -> None:
+        """Resets the abort flag prior to a new generation turn."""
+        self._abort_event.clear()
+
+    @property
+    def is_aborted(self) -> bool:
+        return self._abort_event.is_set()
+
     def format_chatml(self, messages: List[Dict[str, str]]) -> str:
         """Formats a conversation history into Qwen3.5 ChatML with `system_prompt` prepended if missing."""
         msgs = list(messages)
@@ -358,6 +524,12 @@ class FeralLLMClient:
         eff_steer = self.config_state.steering_scale if steering_scale is None else float(steering_scale)
         do_sample = temp > 1e-4
 
+        stop_criteria = AbortableAgentStoppingCriteria(
+            tokenizer=self.tokenizer,
+            prompt_len=prompt_len,
+            abort_event=self._abort_event,
+            stop_on_tool_call=True,
+        )
         gen_kwargs: Dict[str, Any] = {
             **inputs,
             "max_new_tokens": max_toks,
@@ -365,6 +537,7 @@ class FeralLLMClient:
             "use_cache": True,
             "eos_token_id": self.eos_token_ids,
             "pad_token_id": self.tokenizer.pad_token_id,
+            "stopping_criteria": StoppingCriteriaList([stop_criteria]),
         }
         lp = self.steerer.build_logits_processor(prompt_len=prompt_len, override_scale=eff_steer)
         if len(lp) > 0:
@@ -394,6 +567,7 @@ class FeralLLMClient:
         raw_text = self.tokenizer.decode(gen_ids[:cut], skip_special_tokens=False).strip()
 
         parsed = parse_feral_output(raw_text)
+        parsed.aborted = self._abort_event.is_set()
         parsed.tokens_generated = n_tok
         parsed.elapsed_sec = round(elapsed, 3)
         parsed.tokens_per_sec = round(n_tok / max(elapsed, 1e-6), 2)
@@ -406,9 +580,11 @@ class FeralLLMClient:
         temperature: Optional[float] = None,
         max_new_tokens: Optional[int] = None,
         steering_scale: Optional[float] = None,
+        abort_event: Optional[threading.Event] = None,
     ) -> Generator[Dict[str, Any], None, ParsedFeralTurn]:
         """
-        Streams live tokens via `TextIteratorStreamer` with multi-layer norm-preserving steering.
+        Streams live tokens via `TextIteratorStreamer` with multi-layer norm-preserving steering
+        and instant token-level cancellation via `AbortableAgentStoppingCriteria`.
         """
         prompt = self.format_chatml(messages)
         inputs = self.tokenizer(prompt, return_tensors="pt").to(self.device)
@@ -419,6 +595,13 @@ class FeralLLMClient:
         eff_steer = self.config_state.steering_scale if steering_scale is None else float(steering_scale)
         do_sample = temp > 1e-4
 
+        eff_abort = abort_event if abort_event is not None else self._abort_event
+        stop_criteria = AbortableAgentStoppingCriteria(
+            tokenizer=self.tokenizer,
+            prompt_len=prompt_len,
+            abort_event=eff_abort,
+            stop_on_tool_call=True,
+        )
         streamer = TextIteratorStreamer(
             self.tokenizer,
             skip_prompt=True,
@@ -432,6 +615,7 @@ class FeralLLMClient:
             "use_cache": True,
             "eos_token_id": self.eos_token_ids,
             "pad_token_id": self.tokenizer.pad_token_id,
+            "stopping_criteria": StoppingCriteriaList([stop_criteria]),
         }
         lp = self.steerer.build_logits_processor(prompt_len=prompt_len, override_scale=eff_steer)
         if len(lp) > 0:
@@ -485,6 +669,7 @@ class FeralLLMClient:
         full_text = "".join(accum).strip()
         n_tok = len(self.tokenizer.encode(full_text, add_special_tokens=False))
         parsed = parse_feral_output(full_text)
+        parsed.aborted = eff_abort.is_set()
         parsed.tokens_generated = n_tok
         parsed.elapsed_sec = round(elapsed, 3)
         parsed.tokens_per_sec = round(n_tok / max(elapsed, 1e-6), 2)
